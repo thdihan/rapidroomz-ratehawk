@@ -1,0 +1,25 @@
+# Background worker: booking form/finish/status/order-info, outbox, catalogue, housekeeping.
+[Unit]
+Description=RapidRoomz Supplier Gateway Worker (%i)
+After=network-online.target mysql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rrz-supplier-%i
+Group=rrz-supplier-%i
+WorkingDirectory=/opt/rapidroomz-supplier/%i/current
+EnvironmentFile=/etc/rapidroomz-supplier/%i.env
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node src/worker.js
+Restart=always
+RestartSec=5
+TimeoutStopSec=60
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

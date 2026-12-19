@@ -1,0 +1,30 @@
+# Instance = environment, e.g. rapidroomz-supplier-gateway@sandbox
+# Dedicated service user, private socket, environment file outside the repo (root:rrz-supplier 0640).
+[Unit]
+Description=RapidRoomz Supplier Gateway API (%i)
+After=network-online.target mysql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rrz-supplier-%i
+Group=rrz-supplier-%i
+WorkingDirectory=/opt/rapidroomz-supplier/%i/current
+EnvironmentFile=/etc/rapidroomz-supplier/%i.env
+Environment=NODE_ENV=production PROCESS_JOBS_INLINE=false
+RuntimeDirectory=rapidroomz-supplier-%i
+RuntimeDirectoryMode=0750
+ExecStart=/usr/bin/node src/server.js
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/rapidroomz-supplier-%i
+CapabilityBoundingSet=
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

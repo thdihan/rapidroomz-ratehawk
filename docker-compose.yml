@@ -1,0 +1,40 @@
+# Local development stack: MySQL 8 + gateway API + worker (mock RateHawk transport).
+# Usage: cp .env.example .env && fill DATA_ENCRYPTION_KEY, then `docker compose up --build`.
+services:
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpassword
+      MYSQL_DATABASE: rapidroomz_supplier_local
+      MYSQL_USER: rr_supplier
+      MYSQL_PASSWORD: devpassword
+    ports: ["3306:3306"]
+    volumes: [mysql-data:/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-prootpassword"]
+      interval: 5s
+      retries: 20
+
+  migrate:
+    build: .
+    env_file: .env
+    environment: { DB_HOST: mysql, DB_USER: rr_supplier, DB_PASSWORD: devpassword, DB_SOCKET_PATH: "", DB_ALLOW_PUBLIC_KEY_RETRIEVAL: "true" }
+    command: ["npx", "knex", "--knexfile", "knexfile.js", "migrate:latest"]
+    depends_on: { mysql: { condition: service_healthy } }
+
+  gateway:
+    build: .
+    env_file: .env
+    environment: { DB_HOST: mysql, DB_USER: rr_supplier, DB_PASSWORD: devpassword, DB_SOCKET_PATH: "", DB_ALLOW_PUBLIC_KEY_RETRIEVAL: "true", HTTP_HOST: 0.0.0.0, PROCESS_JOBS_INLINE: "false" }
+    ports: ["8090:8090"]
+    depends_on: { migrate: { condition: service_completed_successfully } }
+
+  worker:
+    build: .
+    env_file: .env
+    environment: { DB_HOST: mysql, DB_USER: rr_supplier, DB_PASSWORD: devpassword, DB_SOCKET_PATH: "", DB_ALLOW_PUBLIC_KEY_RETRIEVAL: "true" }
+    command: ["node", "src/worker.js"]
+    depends_on: { migrate: { condition: service_completed_successfully } }
+
+volumes:
+  mysql-data:

@@ -1,0 +1,274 @@
+openapi: 3.1.0
+info:
+  title: RapidRoomz Supplier Gateway — internal contract
+  version: 1.0.0
+  description: |
+    Private Core (Laravel) <-> supplier gateway contract. NOT a public API.
+    Every /internal/v1 request (except /health) must carry the HMAC headers described in
+    `components.securitySchemes.rrSignature`. Success envelope: `{schema_version, ok: true, data, meta}`;
+    error envelope: `{schema_version, ok: false, error: {code, message, details, provider}, meta}`.
+    Money is integer minor units + ISO 4217 currency. `null` and `0` are distinct.
+servers:
+  - url: http://127.0.0.1:8090
+    description: Loopback (or private Unix socket via HTTP_SOCKET_PATH)
+security:
+  - rrSignature: []
+paths:
+  /health:
+    get:
+      security: []
+      summary: Liveness/readiness (no secrets)
+      responses: { '200': { description: ok }, '503': { description: database unavailable } }
+  /internal/v1/capabilities:
+    get: { summary: Adapter capabilities per supplier account, responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /internal/v1/health/details:
+    get: { summary: Secret-free config summary and job queue stats, responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /internal/v1/reference/countries:
+    get: { summary: Full ISO 3166-1 passport country list (names), responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /internal/v1/search/hotels:
+    post:
+      summary: SERP by hotel ids (preview only — no quote tokens)
+      requestBody: { required: true, content: { application/json: { schema: { allOf: [{ $ref: '#/components/schemas/SearchContext' }, { type: object, required: [hids], properties: { hids: { type: array, items: { type: integer }, maxItems: 300 } } }] } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' }, '422': { $ref: '#/components/responses/Error' }, '502': { $ref: '#/components/responses/Error' } }
+  /internal/v1/search/region:
+    post:
+      summary: SERP by numeric ETG region id
+      requestBody: { required: true, content: { application/json: { schema: { allOf: [{ $ref: '#/components/schemas/SearchContext' }, { type: object, required: [region_id], properties: { region_id: { type: integer }, hotels_limit: { type: integer } } }] } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' } }
+  /internal/v1/search/geo:
+    post:
+      summary: SERP by coordinates (capability-gated, SearchByGeo)
+      requestBody: { required: true, content: { application/json: { schema: { allOf: [{ $ref: '#/components/schemas/SearchContext' }, { type: object, required: [latitude, longitude, radius], properties: { latitude: { type: number }, longitude: { type: number }, radius: { type: integer }, hotels_limit: { type: integer } } }] } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' }, '501': { $ref: '#/components/responses/Error' } }
+  /internal/v1/hotels/availability:
+    post:
+      summary: Hotel page — exactly ONE provider HP call; returns offers with opaque quote_token_id
+      requestBody: { required: true, content: { application/json: { schema: { allOf: [{ $ref: '#/components/schemas/SearchContext' }, { type: object, required: [hid], properties: { hid: { type: integer }, owner_fingerprint: { type: string, description: 'Optional opaque Core session binding; must be echoed at prebook' } } }] } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' } }
+  /internal/v1/offers/prebook:
+    post:
+      summary: Prebook once per selection; replays stored result on duplicate submit
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [quote_token_id]
+              properties:
+                quote_token_id: { type: string, format: uuid }
+                price_increase_percent: { type: integer, default: 0, description: 'Rejected above RATEHAWK_MAX_PRICE_INCREASE_PERCENT (RR policy 0)' }
+                selection_key: { type: string, description: 'Stable per customer selection (default quote id)' }
+                owner_fingerprint: { type: string }
+                core_correlation_id: { type: string }
+      responses:
+        '200':
+          description: |
+            data.result = prebook_ok | price_changed | conditions_changed | unavailable | error.
+            prebook_ok => no consent UI. Otherwise consent_required=true and consent_fingerprint must be sent at commit.
+          content: { application/json: { schema: { $ref: '#/components/schemas/PrebookResult' } } }
+        '409': { $ref: '#/components/responses/Error' }
+        '410': { $ref: '#/components/responses/Error' }
+  /internal/v1/catalogue/projection:
+    post:
+      summary: Cursor-paged catalogue projection for Core (official only unless include_synthetic)
+      requestBody: { content: { application/json: { schema: { type: object, properties: { after_id: { type: integer, default: 0 }, limit: { type: integer, default: 50, maximum: 200 }, include_synthetic: { type: boolean, default: false } } } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' } }
+  /internal/v1/catalogue/sync:
+    post:
+      summary: Queue a catalogue run (serialized per account)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [mode], properties: { mode: { enum: [region, full, incremental, hotels] }, hids: { type: array, items: { type: integer } }, language: { type: string } } } } } }
+      responses: { '202': { $ref: '#/components/responses/Ok' }, '409': { $ref: '#/components/responses/Error' } }
+  /internal/v1/catalogue/runs:
+    get: { summary: Recent catalogue runs, responses: { '200': { $ref: '#/components/responses/Ok' } } }
+  /internal/v1/catalogue/runs/{runId}:
+    get:
+      summary: Catalogue run summary (counts, artifact hash, source timestamp, state)
+      parameters: [{ name: runId, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { $ref: '#/components/responses/Ok' } }
+  /internal/v1/bookings/commit:
+    post:
+      summary: Commit a prebooked quote (async). Requires Core-signed commitment authorization.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [idempotency_key, core_correlation_id, quote_token_id, guest_details, user_ip, commitment_authorization]
+              properties:
+                idempotency_key: { type: string, minLength: 8, maxLength: 128 }
+                core_correlation_id: { type: string }
+                quote_token_id: { type: string, format: uuid }
+                consent_fingerprint: { type: string, description: 'Required when prebook result required consent' }
+                user_ip: { type: string, description: 'Actual trusted customer IP from Core proxy chain' }
+                guest_details: { $ref: '#/components/schemas/GuestDetails' }
+                commitment_authorization: { $ref: '#/components/schemas/Commitment' }
+                certification_context:
+                  type: object
+                  description: local/sandbox only
+                  properties: { partner_order_id_suffix: { enum: [unknown_success, unknown_soldout, unknown_book_limit] } }
+      responses:
+        '202': { description: 'Attempt accepted (or replayed for same key+body)', content: { application/json: { schema: { $ref: '#/components/schemas/AttemptEnvelope' } } } }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '410': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /internal/v1/bookings/status:
+    post:
+      summary: Attempt state + form aliases (attempt_reference OR partner_order_id [+ core_correlation_id])
+      requestBody: { content: { application/json: { schema: { type: object, properties: { attempt_reference: { type: string }, partner_order_id: { type: string }, core_correlation_id: { type: string } } } } } }
+      responses: { '200': { content: { application/json: { schema: { $ref: '#/components/schemas/AttemptEnvelope' } } }, description: ok } }
+  /internal/v1/bookings/retrieve:
+    post:
+      summary: Read-only provider order info by exact partner_order_id (after propagation delay)
+      requestBody: { content: { application/json: { schema: { type: object, required: [partner_order_id], properties: { partner_order_id: { type: string } } } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' } }
+  /internal/v1/bookings/terminal-evidence:
+    post:
+      summary: Read-only terminal evidence (provider transaction log, no PII)
+      requestBody: { content: { application/json: { schema: { type: object, properties: { attempt_reference: { type: string } } } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' } }
+  /internal/v1/bookings/cancel:
+    post:
+      summary: Cancel a CONFIRMED attempt. Unknown outcome => CANCELLATION_UNKNOWN + reconciliation (no retry/refund).
+      requestBody: { content: { application/json: { schema: { type: object, required: [attempt_reference], properties: { attempt_reference: { type: string }, reason: { type: string } } } } } }
+      responses: { '200': { content: { application/json: { schema: { $ref: '#/components/schemas/AttemptEnvelope' } } }, description: ok }, '409': { $ref: '#/components/responses/Error' } }
+  /internal/v1/bookings/recovery-evidence:
+    post:
+      summary: Record Core recovery evidence and trigger status reconciliation (never automatic success)
+      requestBody: { content: { application/json: { schema: { type: object, required: [idempotency_key, partner_order_id], properties: { idempotency_key: { type: string }, partner_order_id: { type: string }, started_at: { type: string }, completed_at: { type: string }, core_attempt_reference: { type: string } } } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' } }
+  /internal/v1/events/pending:
+    post:
+      summary: Pull-mode fallback — undelivered outbox events after cursor
+      requestBody: { content: { application/json: { schema: { type: object, properties: { after_id: { type: integer }, limit: { type: integer } } } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' } }
+  /internal/v1/events/ack:
+    post:
+      summary: Pull-mode durable acknowledgement
+      requestBody: { content: { application/json: { schema: { type: object, required: [event_ids], properties: { event_ids: { type: array, items: { type: string } } } } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' } }
+  /internal/v1/events/replay:
+    post:
+      summary: Ops replay of a dead-lettered event (same event_id)
+      requestBody: { content: { application/json: { schema: { type: object, required: [event_id], properties: { event_id: { type: string } } } } } }
+      responses: { '200': { $ref: '#/components/responses/Ok' } }
+components:
+  securitySchemes:
+    rrSignature:
+      type: apiKey
+      in: header
+      name: X-RR-Signature
+      description: |
+        Headers: X-RR-Key-Id, X-RR-Timestamp (unix s), X-RR-Nonce (8-128 [A-Za-z0-9._:-], single use),
+        X-RR-Content-SHA256 (hex sha256 of raw body), X-RR-Signature = hex HMAC-SHA256(secret,
+        "METHOD\nPATH_WITH_QUERY\nTIMESTAMP\nNONCE\nBODY_SHA256"). Optional X-RR-Correlation-Id.
+  responses:
+    Ok:
+      description: Success envelope
+      content: { application/json: { schema: { type: object, properties: { schema_version: { type: string }, ok: { const: true }, data: { type: object }, meta: { $ref: '#/components/schemas/Meta' } } } } }
+    Error:
+      description: Error envelope
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+  schemas:
+    Meta: { type: object, properties: { correlation_id: { type: string }, request_id: { type: string } } }
+    Error:
+      type: object
+      properties:
+        schema_version: { type: string }
+        ok: { const: false }
+        error:
+          type: object
+          properties:
+            code: { type: string, examples: [VALIDATION_FAILED, UNAUTHORIZED, FORBIDDEN, NOT_FOUND, IDEMPOTENCY_CONFLICT, QUOTE_EXPIRED, QUOTE_NOT_AVAILABLE, PREBOOK_IN_PROGRESS, RATE_LIMITED, CAPABILITY_UNSUPPORTED, SEARCH_FAILED, SEARCH_TIMEOUT, SUPPLIER_AUTH_FAILED, CANCEL_REJECTED, NOT_CANCELLABLE] }
+            message: { type: string }
+            details: {}
+            provider: { type: [object, 'null'], properties: { http_status: { type: integer }, status: { type: string }, error: { type: string }, transport_error: { type: string }, request_id: { type: string } } }
+        meta: { $ref: '#/components/schemas/Meta' }
+    SearchContext:
+      type: object
+      required: [checkin_date, checkout_date, residency, rooms]
+      properties:
+        supplier_code: { type: string, default: ratehawk }
+        supplier_account: { type: string }
+        environment: { type: string }
+        core_correlation_id: { type: string }
+        checkin_date: { type: string, format: date }
+        checkout_date: { type: string, format: date }
+        residency: { type: string, description: 'Passport ISO 3166-1 alpha-2 (required, never inferred)' }
+        language: { type: string, default: en }
+        currency: { type: string, default: USD }
+        rooms:
+          type: array
+          minItems: 1
+          maxItems: 9
+          items: { type: object, required: [adults], properties: { adults: { type: integer, minimum: 1, maximum: 6 }, children_ages: { type: array, maxItems: 4, items: { type: integer, minimum: 0, maximum: 17 } } } }
+    GuestDetails:
+      type: object
+      required: [rooms]
+      properties:
+        rooms:
+          type: array
+          items:
+            type: object
+            properties:
+              guests:
+                type: array
+                items: { type: object, properties: { first_name: { type: string }, last_name: { type: string }, is_child: { type: boolean }, age: { type: integer }, gender: { enum: [male, female] } } }
+        comment: { type: string, maxLength: 500 }
+        arrival_datetime: { type: string }
+    Commitment:
+      type: object
+      required: [commitment_id, supplier_code, supplier_account, environment, quote_token_id, currency, authorized_amount_minor, authorization_type, authorization_reference, expires_at, key_id, signature]
+      description: 'signature = hex HMAC-SHA256(commitment key, canonical JSON of the listed fields with sorted keys; authorized_amount_minor as string)'
+      properties:
+        commitment_id: { type: string }
+        core_attempt_reference: { type: string }
+        supplier_code: { type: string }
+        supplier_account: { type: string }
+        environment: { type: string }
+        quote_token_id: { type: string }
+        currency: { type: string }
+        authorized_amount_minor: { type: [integer, string], description: 'Supplier NET of the prebooked quote (not retail)' }
+        authorization_type: { enum: [stripe_manual_capture, isolated_certification] }
+        authorization_reference: { type: string }
+        expires_at: { type: string, format: date-time }
+        key_id: { type: string }
+        signature: { type: string }
+    PrebookResult:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            result: { enum: [prebook_ok, price_changed, conditions_changed, unavailable, error] }
+            consent_required: { type: boolean }
+            consent_fingerprint: { type: [string, 'null'] }
+            original_net_minor: { type: integer }
+            new_net_minor: { type: integer }
+            currency: { type: string }
+            changes: { type: object }
+            quote: { type: object, description: 'New prebooked quote (stage=prebook) — use its quote_token_id at commit' }
+            replayed: { type: boolean }
+    AttemptEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            attempt:
+              type: object
+              properties:
+                attempt_reference: { type: string }
+                state: { enum: [COMMIT_ACCEPTED, FORM_REQUESTED, FORM_READY, FINISH_DISPATCHED, PROCESSING, CONFIRMED, REJECTED, RECONCILIATION_REQUIRED, CANCELLATION_REQUESTED, CANCELLED, CANCELLATION_UNKNOWN] }
+                public_status: { enum: [pending, confirmed, failed, cancelled, cancellation_pending, pending_reconciliation] }
+                version: { type: integer }
+                partner_order_id: { type: [string, 'null'] }
+                supplier_order_id: { type: [string, 'null'] }
+                net_amount_minor: { type: integer }
+                verified_liability_minor: { type: [integer, 'null'] }
+                cancellation_penalty_minor: { type: [integer, 'null'] }
+                liability_verification_status: { type: string }
+                last_error_code: { type: [string, 'null'] }
+            replayed: { type: boolean }

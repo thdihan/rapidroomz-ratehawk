@@ -1,0 +1,52 @@
+{
+  "name": "rapidroomz-supplier-gateway",
+  "version": "0.1.0",
+  "description": "RapidRoomz standalone supplier engine (RateHawk/ETG first) - Node.js/Express + MySQL",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "worker": "node src/worker.js",
+    "dev": "node --watch src/server.js",
+    "dev:worker": "node --watch src/worker.js",
+    "migrate": "knex --knexfile knexfile.js migrate:latest",
+    "migrate:status": "knex --knexfile knexfile.js migrate:status",
+    "migrate:make": "knex --knexfile knexfile.js migrate:make",
+    "test": "node --test --test-concurrency=1 'tests/**/*.test.js'",
+    "test:unit": "node --test 'tests/unit/**/*.test.js'",
+    "test:integration": "node --test --test-concurrency=1 'tests/integration/**/*.test.js'",
+    "lint": "eslint src tests",
+    "keys:generate": "node scripts/generate-keys.js",
+    "sign:request": "node scripts/sign-request.js",
+    "catalogue:sync": "node scripts/catalogue-sync.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/thdihan/rapidroomz-ratehawk.git"
+  },
+  "license": "UNLICENSED",
+  "bugs": {
+    "url": "https://github.com/thdihan/rapidroomz-ratehawk/issues"
+  },
+  "homepage": "https://github.com/thdihan/rapidroomz-ratehawk#readme",
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "knex": "^3.3.0",
+    "mysql2": "^3.27.0",
+    "node-cron": "^4.6.0",
+    "pino": "^10.4.0",
+    "pino-http": "^11.0.0",
+    "undici": "^8.14.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "supertest": "^7.3.2"
+  },
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  }
+}
