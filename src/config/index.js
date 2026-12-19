@@ -34,15 +34,34 @@ function list(name, def = []) {
   return v.split(',').map((s) => s.trim()).filter(Boolean);
 }
 
-/** Parse "keyId:base64secret,keyId2:base64secret2" (supports key rotation overlap). */
-function keyring(name) {
-  const out = new Map();
-  for (const entry of list(name)) {
-    const idx = entry.indexOf(':');
-    if (idx <= 0) throw new Error(`Config ${name} entries must be keyId:secret`);
-    out.set(entry.slice(0, idx), Buffer.from(entry.slice(idx + 1), 'base64'));
+// Laravel StandaloneRateHawk scopes granted to Core's key (supplier-engine/ratehawk/config/internal_api.php).
+export const CORE_DEFAULT_SCOPES = [
+  'health.read', 'capabilities.read', 'search.execute', 'hotel.read', 'offer.validate', 'prebook.execute',
+  'booking.commit', 'booking.read', 'booking.cancel', 'booking.recovery_read', 'reconcile.execute',
+  'catalogue.sync', 'financial.read',
+];
+
+// Laravel commitment authorization types (InternalSupplierGatewayController::commitBooking).
+export const AUTHORIZATION_TYPES = ['stripe_auth', 'b2b_wallet', 'pay_at_property', 'isolated_certification'];
+
+/**
+ * Inbound key map: keyId -> { secret (raw string, NOT base64), sender, status, scopes }.
+ * Primary key mirrors Laravel env names. INTERNAL_API_CORE_NEXT_KEY_ID/SECRET adds a "rotating" key for overlap.
+ */
+function inboundKeys() {
+  const keys = new Map();
+  const scopes = list('INTERNAL_API_CORE_SCOPES', CORE_DEFAULT_SCOPES);
+  const primarySecret = str('INTERNAL_API_CORE_SECRET', '');
+  if (primarySecret) {
+    keys.set(str('INTERNAL_API_CORE_KEY_ID', 'core_to_ratehawk_v1'), {
+      secret: primarySecret, sender: 'core', status: str('INTERNAL_API_CORE_KEY_STATUS', 'active').toLowerCase(), scopes,
+    });
   }
-  return out;
+  const nextSecret = str('INTERNAL_API_CORE_NEXT_SECRET', '');
+  if (nextSecret) {
+    keys.set(str('INTERNAL_API_CORE_NEXT_KEY_ID', 'core_to_ratehawk_v2'), { secret: nextSecret, sender: 'core', status: 'rotating', scopes });
+  }
+  return keys;
 }
 
 export function loadConfig(overrides = {}) {
@@ -52,11 +71,11 @@ export function loadConfig(overrides = {}) {
     service: {
       name: str('SERVICE_NAME', 'rapidroomz-supplier-gateway'),
       host: str('HTTP_HOST', '127.0.0.1'),
-      port: int('HTTP_PORT', 8090),
+      port: int('HTTP_PORT', 8001),
       socketPath: str('HTTP_SOCKET_PATH'), // optional private Unix socket
       bodyLimit: str('HTTP_BODY_LIMIT', '256kb'),
       trustProxy: str('HTTP_TRUST_PROXY', 'loopback'),
-      schemaVersion: '1',
+      schemaVersion: 'v1',
       logLevel: str('LOG_LEVEL', 'info'),
     },
     db: {
@@ -74,19 +93,23 @@ export function loadConfig(overrides = {}) {
       allowPublicKeyRetrieval: bool('DB_ALLOW_PUBLIC_KEY_RETRIEVAL', false),
     },
     security: {
-      // Inbound Core -> gateway request signing keys.
-      callerKeys: keyring('INTERNAL_CALLER_KEYS'),
-      // Core-signed booking commitment keys (may equal caller keys, but separate is recommended).
-      commitmentKeys: keyring('COMMITMENT_SIGNING_KEYS'),
-      // Gateway -> Core event inbox signing key (keyId:secret, first entry is active).
-      outboundKeys: keyring('CORE_EVENT_SIGNING_KEYS'),
-      replayWindowSeconds: int('INTERNAL_REPLAY_WINDOW_SECONDS', 300),
-      headerPrefix: str('INTERNAL_HEADER_PREFIX', 'X-RR'),
+      // Internal contract identity (Laravel config/supplier_gateway.php <-> internal_api.php).
+      serviceIdentity: str('INTERNAL_API_SERVICE_IDENTITY', 'ratehawk'),
+      contractVersion: 'v1',
+      // Must equal Core's RATEHAWK_ENV (sent as X-Internal-Environment). Local dev defaults to "sandbox".
+      contractEnvironment: str('INTERNAL_API_ENVIRONMENT', environment === 'local' ? 'sandbox' : environment).toLowerCase(),
+      timestampToleranceSeconds: int('INTERNAL_API_TIMESTAMP_TOLERANCE', 300),
+      // Inbound: Core -> gateway (Core: INTERNAL_API_RATEHAWK_KEY_ID / INTERNAL_API_RATEHAWK_SECRET).
+      inboundKeys: inboundKeys(),
       dataEncryptionKey: str('DATA_ENCRYPTION_KEY') ? Buffer.from(str('DATA_ENCRYPTION_KEY'), 'base64') : null,
-      allowedAuthorizationTypes: list('COMMITMENT_AUTHORIZATION_TYPES', ['stripe_manual_capture', 'isolated_certification']),
+      allowedAuthorizationTypes: list('COMMITMENT_AUTHORIZATION_TYPES', environment === 'production'
+        ? AUTHORIZATION_TYPES.filter((t) => t !== 'isolated_certification')
+        : AUTHORIZATION_TYPES),
+      // Fallback for guest_details.user_ip (Laravel falls back to 127.0.0.1). Core should send the real client IP.
+      defaultUserIp: str('RATEHAWK_DEFAULT_USER_IP', '127.0.0.1'),
     },
     ratehawk: {
-      accountAlias: str('RATEHAWK_ACCOUNT_ALIAS', 'ratehawk-local'),
+      accountAlias: str('RATEHAWK_SUPPLIER_ACCOUNT', 'default'),
       keyId: str('RATEHAWK_KEY_ID'),
       apiKey: str('RATEHAWK_API_KEY'),
       transport: str('RATEHAWK_TRANSPORT', environment === 'local' ? 'mock' : 'live'),
@@ -130,11 +153,21 @@ export function loadConfig(overrides = {}) {
       workerPollIntervalMs: int('WORKER_POLL_INTERVAL_MS', 500),
       workerConcurrency: int('WORKER_CONCURRENCY', 4),
       processInline: bool('PROCESS_JOBS_INLINE', true),
+      // Synchronous commit budget (Core waits up to 130 s for /bookings/commit): form + finish run inline.
+      commitInlineBudgetMs: int('COMMIT_INLINE_BUDGET_MS', 90000),
+      commitInlineMaxSleepMs: int('COMMIT_INLINE_MAX_SLEEP_MS', 4000),
     },
     core: {
-      eventInboxUrl: str('CORE_EVENT_INBOX_URL'),
+      // Outbound: gateway -> Core event inbox POST /internal/v1/events/supplier
+      // (Core: INTERNAL_API_RATEHAWK_INBOUND_SECRET under key ratehawk_to_core_v1, scope events.deliver).
+      origin: (str('CORE_INTERNAL_API_ORIGIN', '') ?? '').replace(/\/+$/, ''),
+      unixSocket: str('CORE_INTERNAL_API_SOCKET', ''),
+      recipient: 'core',
+      keyId: str('INTERNAL_API_OUTBOUND_KEY_ID', 'ratehawk_to_core_v1'),
+      secret: str('INTERNAL_API_OUTBOUND_SECRET', ''),
+      allowedOrigins: list('CORE_INTERNAL_ALLOWED_ORIGINS', ['https://rapidroomz.com', 'http://127.0.0.1', 'http://localhost']),
       eventMaxAttempts: int('CORE_EVENT_MAX_ATTEMPTS', 20),
-      eventTimeoutMs: int('CORE_EVENT_TIMEOUT_MS', 10000),
+      eventTimeoutMs: int('CORE_INTERNAL_API_TIMEOUT', 10) * 1000,
     },
     catalogue: {
       autosync: bool('CATALOGUE_AUTOSYNC', false), // deliberately false until approved
@@ -171,9 +204,17 @@ export function validateConfig(cfg) {
   if (cfg.db.allowPublicKeyRetrieval && ['sandbox', 'test', 'production'].includes(cfg.environment)) {
     errors.push('DB_ALLOW_PUBLIC_KEY_RETRIEVAL is a dev/CI option; use DB_SOCKET_PATH or DB_SSL outside local');
   }
-  if (cfg.environment !== 'local') {
-    if (cfg.security.callerKeys.size === 0) errors.push('INTERNAL_CALLER_KEYS is required outside local');
-    if (cfg.security.commitmentKeys.size === 0) errors.push('COMMITMENT_SIGNING_KEYS is required outside local');
+  if (cfg.environment !== 'local' && cfg.security.inboundKeys.size === 0) {
+    errors.push('INTERNAL_API_CORE_SECRET is required outside local');
+  }
+  for (const [id, k] of cfg.security.inboundKeys) {
+    if (!['active', 'rotating', 'revoked'].includes(k.status)) errors.push(`key ${id}: status must be active, rotating or revoked`);
+  }
+  for (const t of cfg.security.allowedAuthorizationTypes) {
+    if (!AUTHORIZATION_TYPES.includes(t)) errors.push(`COMMITMENT_AUTHORIZATION_TYPES: unknown type ${t}`);
+  }
+  if (cfg.core.origin) {
+    if (!cfg.core.secret) errors.push('INTERNAL_API_OUTBOUND_SECRET is required when CORE_INTERNAL_API_ORIGIN is set');
   }
   if (!cfg.security.dataEncryptionKey || cfg.security.dataEncryptionKey.length !== 32) {
     errors.push('DATA_ENCRYPTION_KEY must be a base64 encoded 32-byte key');
@@ -195,11 +236,12 @@ export function describeConfig(cfg) {
     account: cfg.ratehawk.accountAlias,
     transport: cfg.ratehawk.transport,
     origin: cfg.ratehawk.transport === 'live' ? cfg.ratehawk.origin : 'mock://ratehawk',
-    caller_keys: [...cfg.security.callerKeys.keys()],
+    contract_environment: cfg.security.contractEnvironment,
+    inbound_key_ids: [...cfg.security.inboundKeys.keys()],
     catalogue_autosync: cfg.catalogue.autosync,
     booking_cutoff_seconds: cfg.lifecycle.bookingCutoffSeconds,
     max_price_increase_percent: cfg.ratehawk.maxPriceIncreasePercent,
-    core_event_inbox_configured: Boolean(cfg.core.eventInboxUrl),
+    core_event_inbox_configured: Boolean(cfg.core.origin && cfg.core.secret),
   };
 }
 

@@ -26,7 +26,7 @@ services:
     build: .
     env_file: .env
     environment: { DB_HOST: mysql, DB_USER: rr_supplier, DB_PASSWORD: devpassword, DB_SOCKET_PATH: "", DB_ALLOW_PUBLIC_KEY_RETRIEVAL: "true", HTTP_HOST: 0.0.0.0, PROCESS_JOBS_INLINE: "false" }
-    ports: ["8090:8090"]
+    ports: ["8001:8001"]
     depends_on: { migrate: { condition: service_completed_successfully } }
 
   worker:

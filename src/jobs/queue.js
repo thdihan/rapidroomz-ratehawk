@@ -31,6 +31,12 @@ export class JobQueue {
     }
   }
 
+  /** Move a pending deduplicated job earlier (never later). */
+  async bringForward(dedupeKey, runAt) {
+    await this.db('jobs').where({ dedupe_key: dedupeKey, state: 'pending' }).andWhere('run_at', '>', runAt)
+      .update({ run_at: runAt, updated_at: this.now() });
+  }
+
   async claim(owner, limit = 4, types = null) {
     return this.db.transaction(async (trx) => {
       const now = this.now();

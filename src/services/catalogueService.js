@@ -313,18 +313,53 @@ export class CatalogueService {
           external_room_id: r.external_room_id,
           room_name: r.room_name,
           rg_ext: json(r.rg_ext),
-          signature: r.rg_ext_signature,
+          rg_ext_signature: r.rg_ext_signature,
           images: json(r.images),
           room_amenities: json(r.room_amenities),
         })),
       })),
       pagination: {
         after_id: after,
-        next_after_id: page.length ? Number(page[page.length - 1].projection_cursor) : after,
+        next_after_id: rows.length > lim && page.length ? Number(page[page.length - 1].projection_cursor) : null,
         limit: lim,
         has_more: rows.length > lim,
         include_synthetic: Boolean(includeSynthetic),
       },
+    };
+  }
+
+  /** Laravel hotels/details shape from the local projection (no provider call). */
+  async hotelDetails(accountId, hid) {
+    const h = await this.db('supplier_hotels').where({ account_id: accountId, hid }).orderBy('id', 'desc').first();
+    if (!h) return null;
+    const rooms = await this.db('supplier_rooms').where({ hotel_id: h.id });
+    return {
+      hid: Number(h.hid),
+      external_hotel_id: h.external_hotel_id,
+      data_source: h.data_source,
+      is_official: Boolean(h.is_official),
+      is_active: Boolean(h.is_active),
+      name: h.name,
+      country_code: h.country_code,
+      city: h.city,
+      address: h.address,
+      star_rating: h.star_rating,
+      latitude: h.latitude === null ? null : Number(h.latitude),
+      longitude: h.longitude === null ? null : Number(h.longitude),
+      check_in_time: h.check_in_time,
+      check_out_time: h.check_out_time,
+      metapolicy_struct: json(h.metapolicy_struct),
+      metapolicy_extra_info: h.metapolicy_extra_info,
+      amenities: json(h.amenities) ?? [],
+      images: json(h.images) ?? [],
+      rooms: rooms.map((r) => ({
+        external_room_id: r.external_room_id,
+        room_name: r.room_name,
+        rg_ext: json(r.rg_ext),
+        rg_ext_signature: r.rg_ext_signature,
+        images: json(r.images) ?? [],
+        room_amenities: json(r.room_amenities) ?? [],
+      })),
     };
   }
 

@@ -1,0 +1,142 @@
+{
+    "secret": "golden-secret-not-real-0123456789abcdef",
+    "requests": [
+        {
+            "m": "POST",
+            "p": "/internal/v1/search/hotels",
+            "q": "",
+            "b": "{\"checkin_date\":\"2026-12-31\",\"residency\":\"gb\",\"hids\":[10004834],\"rooms\":[{\"adults\":2,\"children_ages\":[]}],\"name\":\"Zoë/Ünïcode €\"}",
+            "ts": "1766000000",
+            "nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "key": "core_to_ratehawk_v1",
+            "s": "core",
+            "r": "ratehawk",
+            "e": "sandbox",
+            "canon": "POST\n/internal/v1/search/hotels\n\nb9e95e48f9a01b5caf8de773dd1cd1125c5fadbbfee8774bb6851b175622957a\n1766000000\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ncore_to_ratehawk_v1\ncore\nratehawk\nsandbox\nv1",
+            "sig": "e8db015ab5e1a19131fadd429b63604a3d54c156531a8ffd5a1ba6c4269b9dc7"
+        },
+        {
+            "m": "GET",
+            "p": "/internal/v1/health",
+            "q": "",
+            "b": "",
+            "ts": "1766000001",
+            "nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "key": "core_to_ratehawk_v1",
+            "s": "core",
+            "r": "ratehawk",
+            "e": "sandbox",
+            "canon": "GET\n/internal/v1/health\n\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n1766000001\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ncore_to_ratehawk_v1\ncore\nratehawk\nsandbox\nv1",
+            "sig": "4635671c51d2b4a0563a32e2e215976e00e4dc17113924d4b32d03d9d2edf6b1"
+        },
+        {
+            "m": "post",
+            "p": "internal/v1/offers/prebook?x=1",
+            "q": "a=1&b=2",
+            "b": "{\"quote_token_id\":\"abc\"}",
+            "ts": "1766000002",
+            "nonce": "cccccccccccccccccccccccccccccccc",
+            "key": "core_to_ratehawk_v1",
+            "s": " Core ",
+            "r": "RATEHAWK",
+            "e": "SandBox",
+            "canon": "POST\n/internal/v1/offers/prebook\na=1&b=2\n75b6d4049bbd945c23785980b2a1c0b16e4255dee459b23319bd93d8a51db314\n1766000002\ncccccccccccccccccccccccccccccccc\ncore_to_ratehawk_v1\ncore\nratehawk\nsandbox\nv1",
+            "sig": "544d019e913e9cdd16b0432513474b53a028f4e6c07de971169d287cdf3af347"
+        },
+        {
+            "m": "POST",
+            "p": "/internal/v1/events/supplier",
+            "q": "",
+            "b": "{\"event_id\":\"e1\",\"payload\":{\"state\":\"in_flight\"}}",
+            "ts": "1766000003",
+            "nonce": "dddddddddddddddddddddddddddddddd",
+            "key": "core_to_ratehawk_v1",
+            "s": "ratehawk",
+            "r": "core",
+            "e": "sandbox",
+            "canon": "POST\n/internal/v1/events/supplier\n\nd0a5527832d064abac96bc07cdb8d816c2809ff3fab3afe3335bc1645be663d2\n1766000003\ndddddddddddddddddddddddddddddddd\ncore_to_ratehawk_v1\nratehawk\ncore\nsandbox\nv1",
+            "sig": "0d871c2610ba850e03fef3a5863f162fb40e507a0c1d9ce62187f781c5f406a9"
+        }
+    ],
+    "acks": [
+        {
+            "ts": "1766000000",
+            "nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "status": 200,
+            "body": "{\"status\":\"ok\",\"schema_version\":\"v1\",\"i\":0}",
+            "sender": "ratehawk",
+            "recipient": "core",
+            "ack": "0b9a6f6b9274747923030e2ed4c450ec384b6a00075a5e187de54eb421f56942"
+        },
+        {
+            "ts": "1766000000",
+            "nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "status": 422,
+            "body": "{\"status\":\"ok\",\"schema_version\":\"v1\",\"i\":0}",
+            "sender": "ratehawk",
+            "recipient": "core",
+            "ack": "ef4247fdd50afdc6902530db5f84f15d97bb333a7619e851cd0eafb9382e4ab7"
+        },
+        {
+            "ts": "1766000001",
+            "nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "status": 200,
+            "body": "{\"status\":\"ok\",\"schema_version\":\"v1\",\"i\":1}",
+            "sender": "ratehawk",
+            "recipient": "core",
+            "ack": "719ba1fd0c91897fe2e09a6729e47643e5003cca3ecf12d4640fe650e3678a2b"
+        },
+        {
+            "ts": "1766000001",
+            "nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "status": 422,
+            "body": "{\"status\":\"ok\",\"schema_version\":\"v1\",\"i\":1}",
+            "sender": "ratehawk",
+            "recipient": "core",
+            "ack": "ea15080691b492260c57589bf2635dfcb588f0624d7eac1b9d010476483b9cd2"
+        },
+        {
+            "ts": "1766000002",
+            "nonce": "cccccccccccccccccccccccccccccccc",
+            "status": 200,
+            "body": "{\"status\":\"ok\",\"schema_version\":\"v1\",\"i\":2}",
+            "sender": "RATEHAWK",
+            "recipient": " Core ",
+            "ack": "736a5575ba3a5ba2d2a927af8f2ddf29f9f35b6b795ec2c622490072e06a10ae"
+        },
+        {
+            "ts": "1766000002",
+            "nonce": "cccccccccccccccccccccccccccccccc",
+            "status": 422,
+            "body": "{\"status\":\"ok\",\"schema_version\":\"v1\",\"i\":2}",
+            "sender": "RATEHAWK",
+            "recipient": " Core ",
+            "ack": "9e5615e47736ea8d38f06c925a8663046787bfdf69be5fe61c7dfe212621573c"
+        },
+        {
+            "ts": "1766000003",
+            "nonce": "dddddddddddddddddddddddddddddddd",
+            "status": 200,
+            "body": "{\"status\":\"ok\",\"schema_version\":\"v1\",\"i\":3}",
+            "sender": "core",
+            "recipient": "ratehawk",
+            "ack": "6c23932d9363e61b3928577e93e95693794ef851363afe0f05325164804ccfc3"
+        },
+        {
+            "ts": "1766000003",
+            "nonce": "dddddddddddddddddddddddddddddddd",
+            "status": 422,
+            "body": "{\"status\":\"ok\",\"schema_version\":\"v1\",\"i\":3}",
+            "sender": "core",
+            "recipient": "ratehawk",
+            "ack": "3c82fb4dcc74886e3103c80c9b696fad892f06e005f28b6f5280b74a9a29fa5d"
+        }
+    ],
+    "core_idempotency": {
+        "ts": "1766000100",
+        "nonce": "ffffffffffffffffffffffffffffffff",
+        "idem": "IDEM-123",
+        "canon": "POST\n/internal/v1/bookings/commit\n\n44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\n1766000100\nffffffffffffffffffffffffffffffff\ncore_to_ratehawk_v1\ncore\nratehawk\nsandbox\nv1\nidempotency-key:IDEM-123",
+        "sig": "9e3fb0d64e44c9c2411cc378a9a1088f66077a14830095bbf548aee0a1b166ed"
+    }
+}

@@ -1,8 +1,10 @@
 # RapidRoomz Supplier Gateway (RateHawk / ETG first)
 
 A standalone, supplier-agnostic **supplier engine** built with **Node.js 22 + Express + MySQL 8**.
-It implements the authenticated internal contract the RapidRoomz Laravel Core will call for hotel
-supplier inventory. RateHawk (Emerging Travel Group B2B API v3) is the first adapter; other
+It speaks the **exact internal contract of the Laravel `supplier-engine/ratehawk` service** in
+[`ePorichoy/rapidroomz-ecosystem`](https://github.com/ePorichoy/rapidroomz-ecosystem), so Core's
+existing `StandaloneRateHawkApiAdapter` can call it unchanged and the Laravel standalone service can
+be retired. RateHawk (Emerging Travel Group B2B API v3) is the first adapter; other
 suppliers plug in through the adapter registry.
 
 Built from *Supplier Engine RateHawk Certification Developer Handover* (19 Dec 2026, ticket
@@ -40,12 +42,12 @@ Web (Blade) / Traveller apps (Flutter)
         │ existing public APIs
         ▼
 RapidRoomz Core (Laravel) ── selling price, checkout, Stripe, bookings, Finance/Taxora
-        │ signed, versioned internal contract  (/internal/v1, HMAC + nonce)
+        │ StandaloneRateHawkApiAdapter → Laravel internal contract (/internal/v1, X-Internal-* HMAC + ack)
         ▼
 Supplier Gateway API (this repo, src/server.js) ◄──► MySQL (supplier schema only)
         │        ▲                                        ▲
         │        └── Worker (src/worker.js): form/finish/status/order-info jobs,
-        │            outbox → Core event inbox, catalogue sync, housekeeping
+        │            outbox → Core /internal/v1/events/supplier, catalogue sync, housekeeping
         ▼
 RateHawk adapter (one account + environment per process)
 ```
@@ -66,8 +68,8 @@ Key rules implemented from the handover:
   must be echoed at commit. `price_increase_percent` above policy (default 0) is rejected.
 - Money is integer minor units (BigInt) parsed from provider decimal strings — no floats.
 - Residency (passport) is required, validated against the full ISO 3166-1 list, sent lowercase.
-- Booking: Core-signed **commitment** (exact supplier NET, account, environment, quote) is verified
-  before any provider booking call; local state is committed **before** each non-idempotent HTTP call;
+- Booking: Core's **commitment authorization** (exact supplier NET, account, environment, quote,
+  authorization type) is checked and consumed once before any provider booking call; local state is committed **before** each non-idempotent HTTP call;
   finish is **never resent**; status polling until the configured cutoff, then `RECONCILIATION_REQUIRED`.
 - Every provider call is recorded in `supplier_transactions` with the provider request id; request and
   response bodies are stored **encrypted** (AES-256-GCM) in `evidence_blobs`.
@@ -81,7 +83,7 @@ git clone https://github.com/thdihan/rapidroomz-ratehawk.git
 cd rapidroomz-ratehawk
 npm install
 cp .env.example .env
-npm run keys:generate -- local      # paste DATA_ENCRYPTION_KEY (and optionally the other keys) into .env
+npm run keys:generate -- local      # paste DATA_ENCRYPTION_KEY (and optionally INTERNAL_API_* secrets) into .env
 ```
 
 Create the database (or use `docker compose up mysql`):
@@ -101,27 +103,28 @@ sandbox/production).
 
 ```bash
 npm run migrate          # create the schema (forward-only migrations)
-npm run dev              # API on http://127.0.0.1:8090 (mock RateHawk, jobs run inline)
+npm run dev              # API on http://127.0.0.1:8001 (mock RateHawk, jobs run inline)
 ```
 
 Try it:
 
 ```bash
-curl -s localhost:8090/health
+curl -s localhost:8001/health
 node scripts/sign-request.js GET /internal/v1/capabilities
 node scripts/sign-request.js POST /internal/v1/hotels/availability \
   '{"checkin_date":"2026-12-31","checkout_date":"2027-01-02","residency":"GB","currency":"USD","hid":10004834,"rooms":[{"adults":2,"children_ages":[3]},{"adults":2,"children_ages":[1,5,17]}]}'
 node scripts/catalogue-sync.js hotels 10004834     # ingest content (mock data is flagged non-official)
 ```
 
-With no `INTERNAL_CALLER_KEYS` in `local`, request signing is bypassed (a warning is logged). Set a
-key to exercise signing; `scripts/sign-request.js` signs with the first key automatically.
+With no `INTERNAL_API_CORE_SECRET` in `local`, request signing is bypassed (a warning is logged). Set
+it to exercise signing; `scripts/sign-request.js` signs exactly like Core's `InternalSupplierApiClient`
+(using `INTERNAL_API_CORE_KEY_ID`/`INTERNAL_API_CORE_SECRET`) and verifies the ack signature.
 
 ### Docker
 
 ```bash
 cp .env.example .env    # set DATA_ENCRYPTION_KEY
-docker compose up --build      # mysql + migrate + gateway (:8090) + worker
+docker compose up --build      # mysql + migrate + gateway (:8001) + worker
 ```
 
 ## Configuration
@@ -135,7 +138,7 @@ list. The process binds to **one** environment and refuses inconsistent settings
 | Mock RateHawk transport only in `local` | yes |
 | `RATEHAWK_ORIGIN` must be `https://api-sandbox.ratehawk.com` for sandbox, `https://api.ratehawk.com` for test/production | yes |
 | Live transport requires `RATEHAWK_KEY_ID` + `RATEHAWK_API_KEY` | yes |
-| Caller and commitment keys required outside `local` | yes |
+| `INTERNAL_API_CORE_SECRET` required outside `local`; `INTERNAL_API_OUTBOUND_SECRET` required when `CORE_INTERNAL_API_ORIGIN` is set | yes |
 | `DATA_ENCRYPTION_KEY` must be 32 bytes (base64) | yes |
 | `isolated_certification` authorization type refused in production | yes |
 
@@ -154,60 +157,71 @@ policy, **not** proof of the ETG negotiated cutoff), `RATEHAWK_RPM_*` (verify wi
 | `npm run test:unit` / `npm run test:integration` | Subsets |
 | `npm run lint` | ESLint |
 | `npm run keys:generate -- <env>` | Print fresh random keys for an env file |
-| `node scripts/sign-request.js METHOD PATH [JSON]` | Send a signed request to the running gateway |
+| `node scripts/sign-request.js METHOD PATH [JSON]` | Send a Core-signed request to the running gateway, verify the ack |
+| `php scripts/golden/generate-laravel-hmac-vectors.php <ecosystem path>` | Regenerate HMAC golden vectors from the Laravel classes |
 | `node scripts/catalogue-sync.js <region\|full\|incremental\|hotels> [hids]` | Run a catalogue sync to completion |
 
 ## Internal API
 
-Base path `/internal/v1`, JSON only. Full schema: [`api/openapi-internal.yaml`](api/openapi-internal.yaml).
+Base path `/internal/v1`, JSON only. This is the contract of Laravel's
+`InternalSupplierGatewayController` as called by Core's `StandaloneRateHawkApiAdapter`; schema in
+[`api/openapi-internal.yaml`](api/openapi-internal.yaml), mapping in
+[`docs/laravel-integration.md`](docs/laravel-integration.md).
 
-**Authentication** — every request except `/health` carries:
+**Authentication** (byte-for-byte port of Laravel `HmacSignatureService`, verified against vectors
+generated by the PHP classes — `tests/fixtures/laravel-hmac-vectors.json`):
 
 ```
-X-RR-Key-Id: core-sandbox-1
-X-RR-Timestamp: 1797674400                     # unix seconds, ±300 s window
-X-RR-Nonce: 3f0c...                            # single use (stored; replay ⇒ 401)
-X-RR-Content-SHA256: <hex sha256 of raw body>
-X-RR-Signature: hex(HMAC-SHA256(secret, "POST\n/internal/v1/search/hotels\n1797674400\n3f0c...\n<body sha256>"))
-X-RR-Correlation-Id: <optional, echoed back>
+X-Internal-Key-Id: core_to_ratehawk_v1
+X-Internal-Timestamp: 1797674400              # unix seconds, ±INTERNAL_API_TIMESTAMP_TOLERANCE (300)
+X-Internal-Nonce: <32 hex>                    # single use (replay ⇒ 401 REPLAYED_NONCE)
+X-Internal-Sender: core
+X-Internal-Recipient: ratehawk
+X-Internal-Environment: sandbox               # must equal Core's RATEHAWK_ENV
+X-Internal-Contract-Version: v1
+X-Internal-Signature: hex(HMAC-SHA256(secret, METHOD\n/path\nquery\nsha256(body)\nts\nnonce\nkeyId\nsender\nrecipient\nenv\nversion))
+X-Correlation-ID: <optional>
 ```
 
-**Envelope** — success `{schema_version, ok: true, data, meta: {correlation_id, request_id}}`;
-error `{schema_version, ok: false, error: {code, message, details, provider}, meta}`.
+Every response (success **and** handled error) carries `X-Internal-Ack-Signature` =
+`HMAC(secret, "ack|ts|nonce|status|sha256(body)|ratehawk|core")`; Core rejects responses without a
+valid ack. Auth rejections use Laravel's codes (`MISSING_HMAC_HEADERS`, `RECIPIENT_MISMATCH`,
+`ENVIRONMENT_MISMATCH`, `UNKNOWN_KEY_ID`, `SENDER_IDENTITY_MISMATCH`, `TIMESTAMP_OUT_OF_WINDOW`,
+`INVALID_SIGNATURE`, `REPLAYED_NONCE`, `INSUFFICIENT_SCOPE`, …).
 
-| Method & path | Purpose |
-| --- | --- |
-| `GET /health` | Liveness/readiness (no auth, no secrets) |
-| `GET /capabilities` | Adapter capabilities per account |
-| `GET /health/details` | Secret-free config summary, job stats |
-| `GET /reference/countries` | Full passport country list |
-| `POST /search/hotels` | SERP by `hids` (preview, no tokens) |
-| `POST /search/region` | SERP by numeric `region_id` |
-| `POST /search/geo` | SERP by coordinates (capability-gated) |
-| `POST /hotels/availability` | One HP → offers with opaque `quote_token_id`, room mapping, hotel policy |
-| `POST /offers/prebook` | Prebook a selection (`quote_token_id`, `price_increase_percent`, `selection_key`) |
-| `POST /catalogue/projection` | Cursor-paged official content for Core (`after_id`, `limit` ≤ 200) |
-| `POST /catalogue/sync`, `GET /catalogue/runs[/:id]` | Queue/inspect catalogue runs |
-| `POST /bookings/commit` | Commit prebooked quote (202, async) |
-| `POST /bookings/status` | Attempt state + form aliases |
-| `POST /bookings/retrieve` | Order info by exact `partner_order_id` |
-| `POST /bookings/terminal-evidence` | Provider transaction log for a terminal attempt |
-| `POST /bookings/cancel` | Cancel a confirmed attempt |
-| `POST /bookings/recovery-evidence` | Record Core recovery evidence, trigger reconciliation |
-| `POST /events/pending`, `/events/ack`, `/events/replay` | Pull-mode events and ops replay |
+**Envelope** — success: flat `{"status":"ok","schema_version":"v1", ...}`; error:
+`{"status":"error","error_code":"…","message":"…","schema_version":"v1"}`.
 
-Search context (shared by search/availability):
+| Method & path | Scope | Purpose |
+| --- | --- | --- |
+| `GET /health`, `GET /health/details` | health.read | Health (root `GET /health` is unauthenticated liveness) |
+| `GET /capabilities`, `GET /reference/countries` | capabilities.read | Capabilities, passport countries |
+| `POST /search/hotels`, `/search/region`, `/search/geo` | search.execute | SERP → flat `offers[]` (preview, `quote_token_id: null`) |
+| `POST /search/destinations` | search.execute | 501 `CAPABILITY_NOT_SUPPORTED` (as Laravel) |
+| `POST /hotels/availability` | search.execute | One HP → `offers[]` with `quote_token_id`, `extensions.book_hash` |
+| `POST /hotels/details` | hotel.read | Hotel from the local catalogue projection |
+| `POST /offers/validate` | offer.validate | Quote still valid / prebooked |
+| `POST /offers/prebook` | prebook.execute | `status` prebook_ok / price_changed / conditions_changed + replacement `offer` (`extensions.book_hash` = `p-…`) |
+| `POST /bookings/commit` | booking.commit | Synchronous commit: idempotency ledger, commitment checks, form + finish inline → `attempt.state` (`in_flight` …) |
+| `POST /bookings/status`, `/terminal-evidence`, `/retrieve` | booking.read | `{attempt}` by `attempt_reference` or `core_correlation_id`+`partner_order_id`; `{retrieval}` |
+| `POST /bookings/cancel` | booking.cancel | Cancel a confirmed attempt |
+| `POST /bookings/reconcile` | reconcile.execute | Order-info reconciliation |
+| `POST /bookings/recovery-evidence` | booking.recovery_read | Laravel recovery-evidence shape (`verified_clean`, …) |
+| `POST /financial/evidence` | financial.read | Supplier payable / liability evidence |
+| `POST /catalogue/projection`, `/catalogue/sync`, `GET /catalogue/runs[/:id]` | catalogue.sync | Content projection and runs |
+| `POST /events/replay` | events.replay | Ops replay of a dead-lettered event (not granted to Core by default) |
+
+Search context (Core sends lowercase residency and `rooms[].children_ages`):
 
 ```json
 {
-  "checkin_date": "2026-12-31", "checkout_date": "2027-01-02",
-  "residency": "GB", "currency": "USD", "language": "en",
+  "checkin_date": "2026-12-31", "checkout_date": "2027-01-02", "residency": "gb", "hid": 10004834,
   "rooms": [ {"adults": 2, "children_ages": [3]}, {"adults": 2, "children_ages": [1, 5, 17]} ]
 }
 ```
 
-Validation: 1–30 nights, check-in ≤ 730 days ahead, 1–9 rooms, 1–6 adults and 0–4 children (ages
-0–17) per room, valid ISO country and currency — rejected **before** any provider call.
+Validation (422 `VALIDATION_ERROR`, before any provider call): 1–30 nights, check-in ≤ 730 days
+ahead, 1–9 rooms, 1–6 adults and 0–4 children (ages 0–17) per room, valid ISO country and currency.
 
 ## Booking lifecycle
 
@@ -220,13 +234,31 @@ COMMIT_ACCEPTED → FORM_REQUESTED (retry: new partner_order_id, ≤ MAX_FORM_AT
 CONFIRMED → CANCELLATION_REQUESTED → CANCELLED | CANCELLATION_UNKNOWN (→ reconcile via order info)
 ```
 
+Internal states are mapped to Laravel's attempt states at the API/event boundary
+(`src/domain/lifecycle.js#contractState`):
+
+| Internal | Contract (`attempt.state`, `ratehawk.attempt.<state>` events) |
+| --- | --- |
+| COMMIT_ACCEPTED | prepared |
+| FORM_REQUESTED, FORM_READY | form_pending |
+| FINISH_DISPATCHED, PROCESSING | in_flight |
+| CONFIRMED | supplier_confirmed |
+| REJECTED | definitively_rejected |
+| RECONCILIATION_REQUIRED | reconciliation_required |
+| CANCELLATION_REQUESTED / CANCELLED / CANCELLATION_UNKNOWN | cancel_requested / cancelled / cancel_uncertain |
+
+- `bookings/commit` is synchronous like Laravel: it runs form + finish within
+  `COMMIT_INLINE_BUDGET_MS` (90 s; Core waits ~130 s) and returns `in_flight`. Status polling continues
+  in the worker; Core learns the outcome from `bookings/status` and pushed events. A queued safety-net
+  job resumes the attempt if the request dies mid-way.
+- Core's `guest_details.partner_order_id` is used for the first form call; retries use `<id>-r<n>`
+  (sandbox suffix kept last). The contract always reports Core's id.
 - ETG outcome classification per stage lives in `src/domain/etgErrors.js` (unknown codes are never
-  treated as definitive).
-- Each transition bumps a monotonic `version` and writes one outbox event in the same transaction.
-- After a crash, `recoverOrphans()` re-creates **status** jobs for dispatched attempts — finish is
-  never repeated.
-- Sandbox scenarios: send `certification_context.partner_order_id_suffix` =
-  `unknown_success | unknown_soldout | unknown_book_limit` (local/sandbox only).
+  treated as definitive). Finish is **never** resent; crash recovery only re-creates status jobs.
+- Each transition bumps a monotonic `version`; a contract-state change writes one outbox event in the
+  same transaction.
+- Sandbox scenarios: end Core's `partner_order_id` with `unknown_success | unknown_soldout |
+  unknown_book_limit` (local/sandbox only).
 
 ## Catalogue ingestion
 
@@ -245,12 +277,13 @@ npm test
 ```
 
 - Unit tests: money, residency, occupancy/date invariants, rg_ext matching and amenity rules, ETG
-  classification, state machine, request signing (golden canonical string), commitment binding,
-  encryption, redaction, tax/cancellation normalization, config guards.
-- Integration tests (MySQL `*_test` database, mock RateHawk): RH02/RH03/RH07/RH08/RH09/RH10/RH11,
-  form-retry aliases, idempotency conflicts, commitment tampering, guest composition, residency/age
-  validation, replay/tamper rejection, no hash leakage, catalogue S01–S05, outbox signed delivery
-  and retry.
+  classification, state machine, request/ack signing against **PHP golden vectors** from the Laravel
+  classes (`scripts/golden/generate-laravel-hmac-vectors.php`), encryption, redaction, tax/cancellation normalization, config guards.
+- Integration tests (MySQL `*_test` database, mock RateHawk), all signed exactly like Core and
+  asserting a valid ack on every response: RH02/RH03/RH07/RH08/RH09/RH10/RH11, form-retry aliases,
+  idempotency ledger (`IDEMPOTENCY_PAYLOAD_CONFLICT`), Laravel commitment error codes, guest
+  composition, certification provenance + recovery evidence, residency/age validation, every HMAC
+  rejection code, catalogue S01–S05, outbox delivery to Core (ack required, 409 dead-letter).
 
 Integration tests truncate tables and refuse to run unless the database name ends in `_test`.
 Configure with `TEST_DB_HOST/PORT/USER/PASSWORD/DATABASE/SOCKET_PATH` (falls back to `DB_*`).
@@ -263,25 +296,23 @@ and the full suite against MySQL 8.
 
 ## Connecting to the Laravel Core
 
-Full guide with PHP snippets: **[`docs/laravel-integration.md`](docs/laravel-integration.md)**.
+Full guide: **[`docs/laravel-integration.md`](docs/laravel-integration.md)**. No Laravel code change
+is needed — only Core's `.env`:
 
-Summary:
+| Core `.env` (ecosystem) | Gateway `.env` (this repo) |
+| --- | --- |
+| `USE_STANDALONE_RATEHAWK_ADAPTER=true` | — |
+| `RATEHAWK_INTERNAL_API_ORIGIN=http://127.0.0.1:8001` | `HTTP_PORT=8001` (or `HTTP_SOCKET_PATH` + Core's `RATEHAWK_INTERNAL_API_SOCKET`) |
+| `RATEHAWK_ENV=sandbox` | `INTERNAL_API_ENVIRONMENT=sandbox` |
+| `RATEHAWK_SUPPLIER_ACCOUNT=default` | `RATEHAWK_SUPPLIER_ACCOUNT=default` |
+| `INTERNAL_API_RATEHAWK_KEY_ID` / `INTERNAL_API_RATEHAWK_SECRET` | `INTERNAL_API_CORE_KEY_ID` / `INTERNAL_API_CORE_SECRET` |
+| `INTERNAL_API_RATEHAWK_INBOUND_KEY_ID` / `INTERNAL_API_RATEHAWK_INBOUND_SECRET` | `INTERNAL_API_OUTBOUND_KEY_ID` / `INTERNAL_API_OUTBOUND_SECRET` |
+| Core's own internal origin | `CORE_INTERNAL_API_ORIGIN` + `CORE_INTERNAL_ALLOWED_ORIGINS` |
 
-1. Generate keys (`npm run keys:generate -- sandbox`); put the caller, commitment and event keys in
-   both the gateway env file and Laravel's `config/supplier_gateway.php` env.
-2. Point Laravel's internal supplier client at the gateway's Unix socket or loopback port, signing
-   each request (canonical string above). Keep it behind a feature flag for the isolated sandbox
-   account only; old orders stay on their original engine.
-3. Flow: search → `hotels/availability` (once) → Core prices `net.amount_minor` once → `offers/prebook`
-   at selection → Stripe manual authorization → signed commitment for the supplier NET →
-   `bookings/commit` → events or `bookings/status` → capture only on `CONFIRMED`, release on `REJECTED`.
-4. Provide Core's signed event inbox URL (`CORE_EVENT_INBOX_URL`) or poll `/events/pending`.
-5. Sync the catalogue projection with `catalogue/projection` (`after_id` cursor).
-
-**Before wiring:** inspect the existing `StandaloneRateHawkApiAdapter`, internal client signing and
-`CoreSupplierEventProcessor`. If their header names, canonical string or payload keys differ, adapt
-this gateway (`src/security/signing.js`, `src/http/routes.js`, `src/services/attemptStore.js`
-serializer) to match byte-for-byte and add golden tests. Do not change Laravel's private API.
+Switch-over from the Laravel standalone service: stop it, point the variables above at this gateway,
+keep the same RateHawk account. Bookings the Laravel service made are still retrievable through
+`bookings/retrieve` (same ETG account), but their attempt records stay in the old database — finish
+or reconcile in-flight Laravel attempts before switching.
 
 ## Deployment
 
@@ -301,15 +332,15 @@ src/
   domain/            money, countries, search criteria, rg_ext, lifecycle, ETG classification, errors
   providers/         adapter contract, registry
     ratehawk/        live transport, mock simulator, mapper, adapter
-  security/          request signing, commitment, AES-GCM, redaction, canonical JSON
+  security/          Laravel X-Internal-* signing + ack, AES-GCM, redaction, canonical JSON
   services/          search, prebook, booking lifecycle, catalogue, outbox, rate limiter, stores
   jobs/              durable MySQL queue with leases + runner
-  http/              routes and middleware (auth, correlation, errors)
+  http/              routes, Laravel contract serializers, middleware (HMAC auth + ack, errors)
   store/             knex db + migrations + evidence repository
 api/openapi-internal.yaml
 deploy/{systemd,config,runbooks}
 docs/{laravel-integration.md, certification-matrix.md}
-scripts/             keys, signed requests, catalogue sync
+scripts/             keys, signed requests, catalogue sync, golden/ (PHP vector generator)
 tests/{unit,integration}
 ```
 
@@ -317,9 +348,11 @@ tests/{unit,integration}
 
 - **No real RateHawk sandbox run yet.** The live transport is implemented but unverified: needs
   sandbox keys, the egress IP allowlisted with ETG, and the `/overview` limits.
-- **No parity with the existing Laravel contract yet.** The signing scheme, envelope and field names
-  here are a proposal; they must be checked against the deployed cert.8 adapter and adjusted
-  (golden tests I01).
+- **Laravel contract parity is verified by golden vectors and contract tests, not yet by a live Core
+  → gateway run.** Run Core against the gateway in a sandbox before switching over. Known gaps vs the
+  Laravel service: `bookings/retrieve` `b313_historical_batch` mode, the `catalogue/sync` fixture
+  `hotels` payload (a `mode` is required here), and SERP quote persistence (SERP offers are previews).
+  See [`docs/laravel-compatibility-report.md`](docs/laravel-compatibility-report.md).
 - Core-side work (pricing, consent UI, Stripe, event inbox, the views in ETG feedback items 5/6/9–12)
   is in the Laravel app and not part of this repo.
 - Multiroom bookings with **different** room types (separate provider orders under one Core group)

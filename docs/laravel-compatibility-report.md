@@ -2,7 +2,39 @@
 
 Checked against ecosystem commit `14b877e`. The ecosystem repo was only read; nothing in it was changed.
 
-## Summary
+## Status (updated)
+
+**The gateway now implements the Laravel `supplier-engine/ratehawk` contract** so that Core's
+`StandaloneRateHawkApiAdapter` can call it without code changes. Every ❌/⚠️ row in the original
+findings below has been addressed:
+
+| Area | Now |
+|---|---|
+| Auth headers, canonical string, raw secrets, scopes, rejection codes | Ported from `HmacSignatureService` / `VerifyInternalHmacMiddleware`; checked against PHP-generated golden vectors (`tests/fixtures/laravel-hmac-vectors.json`) |
+| Response ack | `X-Internal-Ack-Signature` + `X-Internal-Correlation-Id` on every handled response |
+| Envelope | Flat `status/schema_version:"v1"`; errors `{status:"error", error_code, message}` with Laravel HTTP codes |
+| Offer shape | Laravel `serializeQuote` field set incl. `extensions.book_hash/match_hash` (`p-` after prebook) |
+| Attempt states | Internal states mapped to Laravel names at the boundary; commit returns 200 with `in_flight` |
+| Commitment | Plain object, integer amount, consumed once (`commitment_authorizations`), Laravel error codes, `isolated_certification` guard |
+| Idempotency | Laravel-style ledger (`internal_idempotency_keys`) with stored status/HTTP code |
+| Routes | `search/destinations` (501), `hotels/details`, `offers/validate`, `bookings/reconcile`, `financial/evidence`; HMAC-protected `health`; inline status poll; `{retrieval}`; Laravel recovery-evidence shape |
+| Events | Laravel envelope pushed to Core `/internal/v1/events/supplier` with `ratehawk_to_core_v1`; delivered only on 2xx + valid Core ack; 409 dead-letters |
+| Config | Env names match Core's (see `docs/laravel-integration.md`); default port 8001 = Core's default origin |
+
+Remaining gaps / not verified:
+
+- No live Core → gateway call has been made yet (Laravel was not run here). Do a sandbox run before
+  retiring the Laravel service.
+- `bookings/retrieve` `mode: "b313_historical_batch"` is not implemented (returns 422).
+- `catalogue/sync` requires a `mode`; Laravel's fixture `hotels` payload is not supported.
+- SERP offers carry no quote token (preview only); Core opens the hotel page before booking.
+- Attempt rows created by the Laravel service are not migrated; finish or reconcile them first.
+
+---
+
+## Original findings (before the compatibility work)
+
+### Summary
 
 **The Node gateway cannot be connected to Laravel Core as it stands.**
 
@@ -53,7 +85,7 @@ Each of these on its own makes every call fail in Core.
 | Supplier account default | `default` | configurable | ✅ set `SUPPLIER_ACCOUNT_ALIAS=default` |
 | Money | integer minor units; Core divides by the ISO scale | BigInt → number when safe | ✅ (must be emitted as a JSON integer) |
 
-## What has to change in the Node gateway (drop-in replacement)
+### What had to change in the Node gateway (drop-in replacement)
 
 1. **Auth**
    - Implement the `X-Internal-*` HMAC verifier byte-for-byte as in `HmacSignatureService`, using raw string secrets.
@@ -87,21 +119,21 @@ Each of these on its own makes every call fail in Core.
 9. **Config/env names**
    - Accept `INTERNAL_API_CORE_SECRET` / `INTERNAL_API_OUTBOUND_KEY_ID` / `INTERNAL_API_OUTBOUND_SECRET` / `CORE_INTERNAL_API_ORIGIN` / `CORE_INTERNAL_API_SOCKET`, so the same `.env` values work on both sides.
 
-## Laravel-side settings once the Node gateway is compatible (no code changes)
+### Laravel-side settings (no code changes)
 
 ```
 USE_STANDALONE_RATEHAWK_ADAPTER=true
 RATEHAWK_INTERNAL_API_ORIGIN=http://127.0.0.1:8001
 RATEHAWK_INTERNAL_API_SOCKET=/run/rapidroomz/supplier-gateway.sock   # or leave empty for TCP
 INTERNAL_API_RATEHAWK_KEY_ID=core_to_ratehawk_v1
-INTERNAL_API_RATEHAWK_SECRET=<same secret as the gateway's core_to_ratehawk_v1>
-INTERNAL_API_RATEHAWK_INBOUND_SECRET=<same secret as the gateway's ratehawk_to_core_v1>
+INTERNAL_API_RATEHAWK_SECRET=<same secret as the gateway's INTERNAL_API_CORE_SECRET>
+INTERNAL_API_RATEHAWK_INBOUND_SECRET=<same secret as the gateway's INTERNAL_API_OUTBOUND_SECRET>
 RATEHAWK_SUPPLIER_ACCOUNT=default
 RATEHAWK_ENV=sandbox
 ```
 
-## Not verified
+### Not verified (at the time)
 
 - No live call between Core and either gateway was made; Laravel was not run here.
 - `StandaloneBookingOrchestrationService` (1,547 lines) was only partly read. It may rely on further attempt fields, for example `evidence.*` and `provider_status`; the Laravel `serializeAttempt` shape should be copied exactly to be safe.
-- `docs/laravel-integration.md` and `README.md` in this repo still describe the X-RR scheme, which is wrong for this Core.
+- `docs/laravel-integration.md` and `README.md` described the X-RR scheme at the time (since updated).

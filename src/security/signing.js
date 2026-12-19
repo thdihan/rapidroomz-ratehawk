@@ -1,71 +1,135 @@
-// Internal request signing (Core <-> gateway).
+// Internal HMAC contract shared with Laravel Core (ePorichoy/rapidroomz-ecosystem).
 //
-// Canonical string (one field per line):
-//   METHOD \n PATH_WITH_QUERY \n TIMESTAMP \n NONCE \n SHA256_HEX(BODY)
-// Signature = hex(HMAC-SHA256(secret, canonical)).
+// Byte-for-byte port of:
+//   Core:        app/Services/Suppliers/Internal/CoreInternalHmacService.php
+//   Standalone:  supplier-engine/ratehawk/app/Services/InternalApi/HmacSignatureService.php
+// Golden vectors produced by the PHP implementation live in tests/fixtures/laravel-hmac-vectors.json.
 //
-// Headers (prefix configurable, default "X-RR"):
-//   X-RR-Key-Id, X-RR-Timestamp (unix seconds), X-RR-Nonce, X-RR-Content-SHA256, X-RR-Signature
-//
-// IMPORTANT: the existing Laravel StandaloneRateHawkApiAdapter has its own signing scheme.
-// Before cut-over, capture its golden vectors and adapt ONLY this module so the bytes match
-// (handover §02 "Internal transport" — preserve existing scheme byte-for-byte until parity is proven).
+// Canonical request (lines joined with "\n"):
+//   UPPER(method), "/" + ltrim(path, "/"), query_string, sha256_hex(raw_body), timestamp, nonce,
+//   key_id, lower(trim(sender)), lower(trim(recipient)), lower(trim(environment)), lower(trim(contract_version))
+//   [+ "idempotency-key:<key>" — Core variant only, when an idempotency key is supplied]
+// Signature  = hex(HMAC-SHA256(raw secret string, canonical))
+// Ack        = hex(HMAC-SHA256(secret, "ack|ts|nonce|status|sha256_hex(response_body)|lower(sender)|lower(recipient)"))
+//   where sender = the responder and recipient = the original caller.
 import crypto from 'node:crypto';
 import { hmacHex, sha256Hex, safeEqual } from './canonical.js';
 
-export function headerNames(prefix = 'X-RR') {
-  return {
-    keyId: `${prefix}-Key-Id`,
-    timestamp: `${prefix}-Timestamp`,
-    nonce: `${prefix}-Nonce`,
-    digest: `${prefix}-Content-SHA256`,
-    signature: `${prefix}-Signature`,
-    correlation: `${prefix}-Correlation-Id`,
-  };
+export const HEADERS = {
+  keyId: 'X-Internal-Key-Id',
+  timestamp: 'X-Internal-Timestamp',
+  nonce: 'X-Internal-Nonce',
+  sender: 'X-Internal-Sender',
+  recipient: 'X-Internal-Recipient',
+  environment: 'X-Internal-Environment',
+  contractVersion: 'X-Internal-Contract-Version',
+  signature: 'X-Internal-Signature',
+  ack: 'X-Internal-Ack-Signature',
+  ackCorrelation: 'X-Internal-Correlation-Id',
+  correlation: 'X-Correlation-ID',
+};
+
+/** Headers that must appear at most once (Laravel rejects duplicates with AMBIGUOUS_SECURITY_HEADERS). */
+export const SECURITY_HEADERS = [
+  HEADERS.keyId, HEADERS.timestamp, HEADERS.nonce, HEADERS.sender, HEADERS.recipient,
+  HEADERS.environment, HEADERS.contractVersion, HEADERS.signature,
+].map((h) => h.toLowerCase());
+
+const norm = (v) => String(v ?? '').trim().toLowerCase();
+
+/** PHP: '/' . ltrim(parse_url($path, PHP_URL_PATH) ?: $path, '/') */
+export function canonicalPath(path) {
+  const p = String(path ?? '');
+  const q = p.indexOf('?');
+  const pathOnly = (q >= 0 ? p.slice(0, q) : p) || p;
+  return `/${pathOnly.replace(/^\/+/, '')}`;
 }
 
-export function canonicalRequest({ method, path, timestamp, nonce, bodyDigest }) {
-  return [method.toUpperCase(), path, String(timestamp), nonce, bodyDigest].join('\n');
+export function canonicalRequest({
+  method, path, queryString = '', rawBody = '', timestamp, nonce, keyId, sender, recipient, environment,
+  contractVersion = 'v1', idempotencyKey = null,
+}) {
+  const lines = [
+    String(method).toUpperCase(),
+    canonicalPath(path),
+    queryString ?? '',
+    sha256Hex(rawBody ?? ''),
+    String(timestamp),
+    String(nonce),
+    String(keyId),
+    norm(sender),
+    norm(recipient),
+    norm(environment),
+    norm(contractVersion),
+  ];
+  if (idempotencyKey !== null && idempotencyKey !== undefined && String(idempotencyKey).trim() !== '') {
+    lines.push(`idempotency-key:${String(idempotencyKey).trim()}`);
+  }
+  return lines.join('\n');
 }
 
-/** Produce signing headers for an outbound request. `body` is the exact raw string sent. */
-export function signRequest({ method, path, body = '', keyId, secret, prefix = 'X-RR', now = Date.now(), nonce }) {
-  const h = headerNames(prefix);
-  const timestamp = Math.floor(now / 1000);
-  const n = nonce ?? crypto.randomUUID();
-  const bodyDigest = sha256Hex(body);
-  const signature = hmacHex(secret, canonicalRequest({ method, path, timestamp, nonce: n, bodyDigest }));
+export function signCanonical(secret, canonical) {
+  if (!secret) throw new Error('INTERNAL_HMAC_SECRET_MISSING: Signing secret must be configured.');
+  return hmacHex(secret, canonical);
+}
+
+export function canonicalAck({ timestamp, nonce, statusCode, responseBody = '', sender, recipient }) {
+  return ['ack', String(timestamp), String(nonce), String(statusCode), sha256Hex(responseBody ?? ''), norm(sender), norm(recipient)].join('|');
+}
+
+export function signAck(secret, args) {
+  return hmacHex(secret, canonicalAck(args));
+}
+
+export function verifyAck(secret, provided, args) {
+  if (!secret || !provided) return false;
+  return safeEqual(signAck(secret, args), String(provided).trim().toLowerCase());
+}
+
+/**
+ * Build the full signed header set for an outbound request (gateway -> Core events, test clients).
+ * `rawBody` must be the exact string that is sent.
+ */
+export function signedHeaders({
+  method, path, rawBody = '', keyId, secret, sender, recipient, environment, contractVersion = 'v1',
+  correlationId = '', now = Date.now(), nonce,
+}) {
+  const timestamp = String(Math.floor(now / 1000));
+  const n = nonce ?? crypto.randomBytes(16).toString('hex');
+  const signature = signCanonical(secret, canonicalRequest({
+    method, path, queryString: '', rawBody, timestamp, nonce: n, keyId, sender, recipient, environment, contractVersion,
+  }));
   return {
-    [h.keyId]: keyId,
-    [h.timestamp]: String(timestamp),
-    [h.nonce]: n,
-    [h.digest]: bodyDigest,
-    [h.signature]: signature,
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    [HEADERS.keyId]: keyId,
+    [HEADERS.timestamp]: timestamp,
+    [HEADERS.nonce]: n,
+    [HEADERS.sender]: sender,
+    [HEADERS.recipient]: recipient,
+    [HEADERS.environment]: environment,
+    [HEADERS.contractVersion]: contractVersion,
+    [HEADERS.signature]: signature,
+    [HEADERS.correlation]: correlationId ?? '',
   };
 }
 
 /**
- * Verify an inbound request. Returns { ok, keyId, reason, nonce, timestamp }.
- * Replay protection (nonce uniqueness) is enforced by the caller with a durable store.
+ * Port of HmacSignatureService::assertTrustedOrigin. Throws when the URL's origin is not allowlisted.
  */
-export function verifyRequest({ method, path, rawBody = '', headers, keys, prefix = 'X-RR', windowSeconds = 300, now = Date.now() }) {
-  const h = headerNames(prefix);
-  const get = (name) => headers[name.toLowerCase()];
-  const keyId = get(h.keyId);
-  const ts = get(h.timestamp);
-  const nonce = get(h.nonce);
-  const digest = get(h.digest);
-  const signature = get(h.signature);
-  if (!keyId || !ts || !nonce || !digest || !signature) return { ok: false, reason: 'missing_signature_headers' };
-  const secret = keys.get(keyId);
-  if (!secret) return { ok: false, reason: 'unknown_key' };
-  if (!/^\d+$/.test(ts)) return { ok: false, reason: 'invalid_timestamp' };
-  const skew = Math.abs(Math.floor(now / 1000) - Number(ts));
-  if (skew > windowSeconds) return { ok: false, reason: 'timestamp_outside_window' };
-  if (!/^[A-Za-z0-9._:-]{8,128}$/.test(nonce)) return { ok: false, reason: 'invalid_nonce' };
-  const actualDigest = sha256Hex(rawBody);
-  if (!safeEqual(actualDigest, digest)) return { ok: false, reason: 'body_digest_mismatch' };
-  const expected = hmacHex(secret, canonicalRequest({ method, path, timestamp: ts, nonce, bodyDigest: actualDigest }));
-  if (!safeEqual(expected, signature)) return { ok: false, reason: 'bad_signature' };
-  return { ok: true, keyId, nonce, timestamp: Number(ts) };
+export function assertTrustedOrigin(url, allowedOrigins = []) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    throw new Error('UNTRUSTED_INTERNAL_DESTINATION: Invalid URL.');
+  }
+  const scheme = u.protocol.replace(/:$/, '').toLowerCase();
+  if (!['https', 'http'].includes(scheme)) throw new Error('UNTRUSTED_INTERNAL_DESTINATION: Unsupported scheme.');
+  const origin = `${scheme}://${u.hostname.toLowerCase()}${u.port ? `:${u.port}` : ''}`;
+  for (const allowed of allowedOrigins) {
+    const a = String(allowed ?? '').trim().toLowerCase().replace(/\/+$/, '');
+    if (a !== '' && (origin === a || origin.startsWith(`${a}:`))) return;
+  }
+  throw new Error(`UNTRUSTED_INTERNAL_DESTINATION: Origin [${origin}] is not in configured allowlist.`);
 }

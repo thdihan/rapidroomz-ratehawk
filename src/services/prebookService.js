@@ -139,7 +139,7 @@ export class PrebookService {
     const expiresAt = new Date(this.clock.now() + this.config.lifecycle.prebookTtlSeconds * 1000);
     const consentFingerprint = resultCode === 'prebook_ok' ? null
       : sha256Hex(canonicalJson({ id, net: match.net.amount_minor, currency: match.net.currency, terms: match.terms_fingerprint }));
-    const offer = { ...publicOffer(match), room_mapping: original.room_mapping ?? null };
+    const offer = { ...publicOffer(match), room_mapping: original.room_mapping ?? null, match_hash: match._private.match_hash ?? null };
     const deltaMinor = sameCurrency ? (BigInt(match.net.amount_minor) - BigInt(quote.net_amount_minor)).toString() : null;
 
     return {

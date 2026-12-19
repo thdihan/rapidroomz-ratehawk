@@ -1,10 +1,9 @@
 // Booking attempt persistence with monotonic versioned transitions. Every transition writes
 // exactly one outbox event in the SAME transaction (transactional outbox).
 import crypto from 'node:crypto';
-import { canTransition, publicStatus } from '../domain/lifecycle.js';
-import { minorToJson } from '../domain/money.js';
+import { canTransition, contractState } from '../domain/lifecycle.js';
+import { eventEnvelope } from '../http/contract.js';
 import { Errors } from '../domain/errors.js';
-import { json } from '../store/db.js';
 
 export class AttemptStore {
   constructor({ db, clock, environment }) {
@@ -46,7 +45,10 @@ export class AttemptStore {
         .update({ ...patch, state: to, version: nextVersion, updated_at: now });
       if (n !== 1) throw Errors.conflict('STATE_CONFLICT', 'Attempt was modified concurrently');
       const updated = await t('booking_attempts').where({ id: attempt.id }).first();
-      if (emit) await this.emit(updated, eventType ?? `supplier.booking.${to.toLowerCase()}`, t);
+      // One event per change of the Laravel contract state (ratehawk.attempt.<state>); internal sub-steps that keep
+      // the same contract state (e.g. FINISH_DISPATCHED -> PROCESSING, both in_flight) are not re-announced.
+      const announce = Boolean(eventType) || contractState(attempt.state) !== contractState(to);
+      if (emit && announce) await this.emit(updated, eventType ?? `ratehawk.attempt.${contractState(to)}`, t);
       return updated;
     };
     return trx ? run(trx) : this.db.transaction(run);
@@ -67,20 +69,18 @@ export class AttemptStore {
 
   async emit(attempt, eventType, trx) {
     const account = await trx('supplier_accounts').where({ id: attempt.account_id }).first();
-    const payload = {
-      schema_version: '1',
-      event_id: crypto.randomUUID(),
-      event_type: eventType,
-      event_version: attempt.version,
-      occurred_at: this.now().toISOString(),
-      supplier_code: account.supplier_code,
-      supplier_account: account.alias,
-      environment: account.environment,
-      attempt: serializeAttempt(attempt, account),
-    };
+    const payload = eventEnvelope({
+      eventId: crypto.randomUUID(),
+      eventType,
+      attempt,
+      account,
+      environment: this.environment,
+      occurredAt: this.now().toISOString(),
+    });
     await trx('outbox_events').insert({
       event_id: payload.event_id,
       attempt_id: attempt.id,
+      idempotency_key: attempt.idempotency_key,
       event_type: eventType,
       event_version: attempt.version,
       transition_key: `${attempt.attempt_reference}:${attempt.version}`,
@@ -89,43 +89,4 @@ export class AttemptStore {
       next_attempt_at: this.now(),
     }).onConflict('transition_key').ignore();
   }
-}
-
-const iso = (d) => (d ? new Date(d).toISOString() : null);
-const minor = (v) => (v === null || v === undefined ? null : minorToJson(v));
-
-/** Internal contract representation of an attempt (no guest PII, no provider hashes). */
-export function serializeAttempt(a, account) {
-  return {
-    attempt_reference: a.attempt_reference,
-    core_attempt_reference: a.core_attempt_reference,
-    core_correlation_id: a.core_correlation_id,
-    idempotency_key: a.idempotency_key,
-    quote_token_id: a.quote_id,
-    supplier_code: account?.supplier_code ?? 'ratehawk',
-    supplier_account: account?.alias ?? null,
-    environment: account?.environment ?? null,
-    state: a.state,
-    public_status: publicStatus(a.state),
-    version: a.version,
-    partner_order_id: a.partner_order_id,
-    supplier_order_id: a.supplier_order_id,
-    provider_status: a.provider_status,
-    last_request_id: a.last_request_id,
-    last_error_code: a.last_error_code,
-    currency: a.currency,
-    net_amount_minor: minor(a.net_amount_minor),
-    verified_liability_minor: minor(a.verified_liability_minor),
-    cancellation_penalty_minor: minor(a.cancellation_penalty_minor),
-    liability_verification_status: a.liability_verification_status,
-    form_attempts: a.form_attempts,
-    poll_attempts: a.poll_attempts,
-    finish_dispatched_at: iso(a.finish_dispatched_at),
-    status_deadline_at: iso(a.status_deadline_at),
-    confirmed_at: iso(a.confirmed_at),
-    terminal_at: iso(a.terminal_at),
-    created_at: iso(a.created_at),
-    updated_at: iso(a.updated_at),
-    evidence: json(a.evidence),
-  };
 }

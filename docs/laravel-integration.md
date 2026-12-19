@@ -1,191 +1,124 @@
-# Connecting the Laravel Core to the Supplier Gateway
+# Connecting the gateway to RapidRoomz Core (Laravel)
 
-The gateway is a **private** service. Laravel Core stays the OTA: customer accounts, search
-presentation, **selling price**, checkout, Stripe, booking records, refunds and Central
-Finance/Taxora. The gateway owns supplier NET, provider hashes, the provider booking lifecycle and
-official catalogue content. Core must never call RateHawk directly for an attempt handled by the
+This gateway is a **drop-in replacement** for the Laravel `supplier-engine/ratehawk` service in
+[`ePorichoy/rapidroomz-ecosystem`](https://github.com/ePorichoy/rapidroomz-ecosystem). Core keeps
+using its existing `App\Services\Suppliers\StandaloneRateHawkApiAdapter` and
+`InternalSupplierApiClient`; nothing in Laravel changes. Only Core's environment is pointed at this
 gateway.
 
-> Before switching anything, follow the handover's discovery tasks: inspect
-> `StandaloneRateHawkApiAdapter`, the internal client's signing scheme, `config/supplier_gateway.php`,
-> `CoreSupplierEventProcessor` and the deployed cert.8 contract. If Laravel's existing scheme or
-> payload names differ from this document, adapt **this gateway** (`src/security/signing.js`,
-> `src/http/routes.js`, serializers) — do not mutate Laravel's private API — and capture golden
-> vectors first.
+Laravel Core stays the OTA (customer accounts, selling price, checkout, Stripe, booking records,
+refunds, Finance/Taxora). The gateway owns supplier NET, provider hashes, the provider booking
+lifecycle and supplier evidence.
 
-## 1. Configuration in Laravel
+Contract sources this gateway mirrors (ecosystem paths):
 
-```php
-// config/supplier_gateway.php (illustrative — merge with the existing file)
-return [
-    'enabled'         => env('SUPPLIER_GATEWAY_NODE_ENABLED', false),   // feature flag, sandbox only first
-    'base_url'        => env('SUPPLIER_GATEWAY_URL', 'http://127.0.0.1:8090'),
-    'socket'          => env('SUPPLIER_GATEWAY_SOCKET'),                // e.g. /run/rapidroomz-supplier-sandbox/gateway.sock
-    'key_id'          => env('SUPPLIER_GATEWAY_KEY_ID'),                // matches INTERNAL_CALLER_KEYS id
-    'key_secret'      => env('SUPPLIER_GATEWAY_KEY_SECRET'),            // base64
-    'commit_key_id'   => env('SUPPLIER_GATEWAY_COMMIT_KEY_ID'),         // matches COMMITMENT_SIGNING_KEYS id
-    'commit_secret'   => env('SUPPLIER_GATEWAY_COMMIT_SECRET'),
-    'event_key_id'    => env('SUPPLIER_GATEWAY_EVENT_KEY_ID'),          // matches CORE_EVENT_SIGNING_KEYS id
-    'event_secret'    => env('SUPPLIER_GATEWAY_EVENT_SECRET'),
-    'account'         => env('SUPPLIER_GATEWAY_ACCOUNT', 'ratehawk-sandbox'),
-    'environment'     => env('SUPPLIER_GATEWAY_ENVIRONMENT', 'sandbox'),
-    'timeout'         => 65,
-];
-```
-
-## 2. Signed HTTP client (PHP)
-
-Canonical string: `METHOD\nPATH_WITH_QUERY\nTIMESTAMP\nNONCE\nSHA256_HEX(BODY)`; signature is
-hex HMAC-SHA256 with the base64-decoded secret. **Sign the exact bytes you send.**
-
-```php
-use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Str;
-
-final class SupplierGatewayClient
-{
-    public function post(string $path, array $payload, ?string $correlationId = null): array
-    {
-        $cfg   = config('supplier_gateway');
-        $body  = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
-        $ts    = (string) time();
-        $nonce = (string) Str::uuid();
-        $digest = hash('sha256', $body);
-        $canonical = implode("\n", ['POST', $path, $ts, $nonce, $digest]);
-        $sig = hash_hmac('sha256', $canonical, base64_decode($cfg['key_secret']));
-
-        $req = Http::timeout($cfg['timeout'])->withHeaders([
-            'Content-Type'        => 'application/json',
-            'X-RR-Key-Id'         => $cfg['key_id'],
-            'X-RR-Timestamp'      => $ts,
-            'X-RR-Nonce'          => $nonce,
-            'X-RR-Content-SHA256' => $digest,
-            'X-RR-Signature'      => $sig,
-            'X-RR-Correlation-Id' => $correlationId ?? (string) Str::uuid(),
-        ]);
-        if ($cfg['socket']) {
-            $req = $req->withOptions(['curl' => [CURLOPT_UNIX_SOCKET_PATH => $cfg['socket']]]);
-        }
-        $res = $req->withBody($body, 'application/json')->post(rtrim($cfg['base_url'], '/') . $path);
-        return ['status' => $res->status(), 'json' => $res->json()];
-    }
-}
-```
-
-Each nonce is single use (replays get HTTP 401). A retried request must be **re-signed**
-(new nonce); idempotency is provided by `idempotency_key` / `selection_key`, not by the nonce.
-
-## 3. Request mapping (customer journey)
-
-| Customer step | Core action | Gateway call |
+| Concern | Laravel source | Gateway |
 | --- | --- | --- |
-| Destination results | Select mapped HIDs from the local projection | `POST /internal/v1/search/hotels` (`hids`, dates, `residency`, `currency`, ordered `rooms[{adults, children_ages}]`) — preview only |
-| Open hotel | Preserve exact context (dates/passport/rooms) | `POST /internal/v1/hotels/availability` — exactly once per open; returns `offers[].quote_token_id` |
-| Price display | **Core** applies `CentralizedPricingEngine` once to `net.amount_minor` + `sell_price_limits` | — (gateway never computes selling price) |
-| Select rate | Immediately, once per selection | `POST /internal/v1/offers/prebook` with `quote_token_id`, `price_increase_percent: 0`, a stable `selection_key` |
-| Checkout | `prebook_ok` → no checkbox/modal. `price_changed`/`conditions_changed` → show exact old/new + deltas, require one-time consent, keep `consent_fingerprint` | — |
-| Pay | Core commits local hold + attempt UUID, creates Stripe manual-capture authorization (`requires_capture`) | — |
-| Book | Sign commitment for the **supplier NET** of the prebooked quote | `POST /internal/v1/bookings/commit` (202) |
-| Wait | Poll or consume events | `POST /internal/v1/bookings/status` / event inbox |
-| Confirmed | Capture once, send traveller confirmation | — |
-| Rejected | Cancel the uncaptured authorization exactly once | — |
-| Cancel | Show expected penalty first | `POST /internal/v1/bookings/cancel` |
+| Request signing, verification, ack | `supplier-engine/ratehawk/.../HmacSignatureService.php`, `VerifyInternalHmacMiddleware.php` | `src/security/signing.js`, `src/http/middleware.js` |
+| Core-side signing (incl. `idempotency-key` line) | `app/Services/Suppliers/Internal/CoreInternalHmacService.php` | `canonicalRequest({ idempotencyKey })` |
+| Routes, scopes, response shapes | `InternalSupplierGatewayController.php`, `routes/api.php` | `src/http/routes.js`, `src/http/contract.js` |
+| Commit validation + idempotency ledger | `RateHawkBookingLifecycleService.php`, `InternalIdempotencyService.php` | `src/services/bookingService.js` (`internal_idempotency_keys`, `commitment_authorizations`) |
+| Events to Core | `OutboxDeliveryService.php` → Core `CoreSupplierEventInboxController` | `src/services/outboxService.js` |
 
-Selling price reference (Core, ODR-15/BR-018): standard B2C `sell = ceil(net / 0.85)` at currency
-minor precision (100.00 → 117.65), respecting `sell_price_limits.min/max` in the limits currency;
-fail closed when unresolved. Never add a second markup in the adapter/DTO.
+## 1. Configure both sides
 
-Taxes: `offers[].taxes.taxes[]` keeps every source instance; `property_payable_totals` are taxes
-**not** included by the supplier — show them once, in original currency, separate from the online
-total. Cancellation timestamps are UTC (`cancellation.timezone = "UTC"`); a `null`
-`free_cancellation_before` means **no free cancellation**.
+Generate secrets once (`npm run keys:generate -- sandbox`) and keep them in the secret store.
 
-## 4. Commitment authorization (PHP)
+| Core `.env` | Gateway env | Notes |
+| --- | --- | --- |
+| `USE_STANDALONE_RATEHAWK_ADAPTER=true` | — | Routes RateHawk through the internal API |
+| `RATEHAWK_INTERNAL_API_ORIGIN=http://127.0.0.1:8001` | `HTTP_HOST=127.0.0.1`, `HTTP_PORT=8001` | Core's default origin is `http://127.0.0.1:8001` |
+| `RATEHAWK_INTERNAL_API_SOCKET=/run/…/gateway.sock` (optional) | `HTTP_SOCKET_PATH=/run/…/gateway.sock` | Unix-socket transport (recommended on the VPS) |
+| `RATEHAWK_ENV=sandbox` | `INTERNAL_API_ENVIRONMENT=sandbox` | Sent as `X-Internal-Environment`; mismatch ⇒ 403 `ENVIRONMENT_MISMATCH` |
+| `RATEHAWK_SUPPLIER_ACCOUNT=default` | `RATEHAWK_SUPPLIER_ACCOUNT=default` | Commitment scope check |
+| `INTERNAL_API_RATEHAWK_KEY_ID=core_to_ratehawk_v1` | `INTERNAL_API_CORE_KEY_ID=core_to_ratehawk_v1` | Core → gateway key |
+| `INTERNAL_API_RATEHAWK_SECRET=<s1>` | `INTERNAL_API_CORE_SECRET=<s1>` | Raw string secret (no base64 decoding) |
+| `INTERNAL_API_RATEHAWK_INBOUND_KEY_ID=ratehawk_to_core_v1` | `INTERNAL_API_OUTBOUND_KEY_ID=ratehawk_to_core_v1` | Gateway → Core events key |
+| `INTERNAL_API_RATEHAWK_INBOUND_SECRET=<s2>` | `INTERNAL_API_OUTBOUND_SECRET=<s2>` | |
+| (Core's own internal origin) | `CORE_INTERNAL_API_ORIGIN`, `CORE_INTERNAL_ALLOWED_ORIGINS`, optional `CORE_INTERNAL_API_SOCKET` | Events go to `{origin}/internal/v1/events/supplier` |
 
-```php
-function signCommitment(array $c, string $keyId, string $secretB64): array
-{
-    $fields = ['commitment_id','core_attempt_reference','supplier_code','supplier_account','environment',
-               'quote_token_id','currency','authorized_amount_minor','authorization_type',
-               'authorization_reference','expires_at'];
-    $p = [];
-    foreach ($fields as $f) { $p[$f] = $c[$f] ?? null; }
-    $p['authorized_amount_minor'] = $p['authorized_amount_minor'] === null ? null : (string) $p['authorized_amount_minor'];
-    ksort($p);
-    $canonical = json_encode($p, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-    return $c + ['key_id' => $keyId, 'signature' => hash_hmac('sha256', $canonical, base64_decode($secretB64))];
-}
+Key rotation: add `INTERNAL_API_CORE_NEXT_KEY_ID` / `INTERNAL_API_CORE_NEXT_SECRET` on the gateway,
+switch Core to the new key, then promote it and remove the old one. A key with
+`INTERNAL_API_CORE_KEY_STATUS=revoked|disabled` is rejected with `KEY_REVOKED_OR_DISABLED`.
+
+## 2. Wire format
+
+Request headers (Core → gateway): `X-Internal-Key-Id`, `X-Internal-Timestamp`, `X-Internal-Nonce`,
+`X-Internal-Sender` (`core`), `X-Internal-Recipient` (`ratehawk`), `X-Internal-Environment`,
+`X-Internal-Contract-Version` (`v1`), `X-Internal-Signature`, optional `X-Correlation-ID`.
+
+```
+canonical = METHOD\n/path\nquery\nsha256hex(raw body)\ntimestamp\nnonce\nkeyId\nsender\nrecipient\nenvironment\nversion[\nidempotency-key:<key>]
+signature = hex(HMAC-SHA256(rawSecret, canonical))
 ```
 
-`authorized_amount_minor` must equal the prebooked quote's `net_amount_minor` (supplier NET, not
-retail) and `currency` its net currency. `authorization_type` is `stripe_manual_capture` (or
-`isolated_certification` in local/sandbox only). Note: PHP `json_encode` escapes differ from JS for
-some characters — keep commitment values ASCII (ids, ISO codes, ISO timestamps) or add a golden test.
+Every response — success and handled errors — carries `X-Internal-Ack-Signature`:
 
-Commit body:
-
-```json
-{
-  "idempotency_key": "<stable Core attempt UUID>",
-  "core_correlation_id": "<correlation>",
-  "quote_token_id": "<prebooked quote id>",
-  "consent_fingerprint": "<only if prebook required consent>",
-  "user_ip": "<actual client IP from trusted proxy chain>",
-  "guest_details": {
-    "rooms": [
-      {"guests": [{"first_name": "Alex", "last_name": "Example", "is_child": false},
-                  {"first_name": "Sam", "last_name": "Example", "is_child": true, "age": 3}]}
-    ],
-    "comment": "optional, <= 500 chars, not guaranteed"
-  },
-  "commitment_authorization": { "...": "signed fields above" }
-}
+```
+ack = hex(HMAC-SHA256(rawSecret, "ack|<ts>|<nonce>|<http status>|sha256hex(response body)|ratehawk|core"))
 ```
 
-Rooms/adults/children ages must match the quoted occupancy exactly; at least one named adult per
-room. The same `idempotency_key` with the same body returns the same attempt; a different body
-returns `409 IDEMPOTENCY_CONFLICT`.
+Core treats a response without a valid ack as `INVALID_INTERNAL_ACK_SIGNATURE` (reconciliation
+required), so the gateway serializes each JSON body once and signs exactly those bytes. Requests
+rejected by the HMAC middleware carry no ack, as in Laravel.
 
-## 5. Event inbox (gateway → Core)
+Envelope: success is a flat `{"status":"ok","schema_version":"v1", ...}`; errors are
+`{"status":"error","error_code":"…","message":"…","schema_version":"v1"}`.
 
-When `CORE_EVENT_INBOX_URL` is set, the worker POSTs each outbox event signed with
-`CORE_EVENT_SIGNING_KEYS` using the same header scheme, plus `X-RR-Event-Id`. Core must:
+Golden vectors produced by the PHP classes are in `tests/fixtures/laravel-hmac-vectors.json`; the unit
+tests check the JS implementation against them. Regenerate with:
 
-1. Verify signature, timestamp window and nonce; dedupe by `event_id` (unique inbox row).
-2. Accept only `event_version` greater than the last applied version for that `attempt_reference`
-   (store newer truth, ignore stale/out-of-order).
-3. Return 2xx **only after durable acceptance**. Non-2xx ⇒ the same event is retried with backoff,
-   then dead-lettered (`/internal/v1/events/replay` for ops).
+```bash
+php scripts/golden/generate-laravel-hmac-vectors.php /path/to/rapidroomz-ecosystem > tests/fixtures/laravel-hmac-vectors.json
+```
 
-Event types: `supplier.booking.commit_accepted`, `.form_requested`, `.form_ready`,
-`.finish_dispatched`, `.processing`, `.confirmed`, `.rejected`, `.reconciliation_required`,
-`.order_info`, `.order_info_unavailable`, `.cancellation_requested`, `.cancelled`,
-`.cancellation_unknown`. Payload: `{schema_version, event_id, event_type, event_version,
-occurred_at, supplier_code, supplier_account, environment, attempt{...}}`.
+## 3. Flow as Core drives it
 
-Pull alternative: `POST /internal/v1/events/pending` + `POST /internal/v1/events/ack`.
+1. **Search**: `POST /search/hotels` (`hids`) or `/search/region` returns flat `offers[]` in Laravel's
+   offer shape. SERP offers are previews (`quote_token_id: null`).
+2. **Hotel page**: `POST /hotels/availability` with `{checkin_date, checkout_date, residency, rooms, hid}`.
+   One HP call. Each offer has `quote_token_id`, integer `net_amount_minor`, `occupancy_snapshot`,
+   `taxes_snapshot`, `cancellation_policies` and `extensions.book_hash` (`h-…`).
+3. **Prebook**: `POST /offers/prebook` `{quote_token_id, price_increase_percent}` returns `status`
+   `prebook_ok | price_changed | conditions_changed` with a replacement `offer` whose
+   `extensions.book_hash` starts with `p-` (Core requires this). Failures follow Laravel's mapping:
+   504 `TRANSPORT_TIMEOUT`, 502 `TRANSPORT_EXCEPTION`, 401 `AUTHENTICATION_FAILURE`, 410
+   `PROVIDER_RATE_EXPIRED`, 422 `PROVIDER_INVALID_PARAMETERS`, 502 `PROVIDER_UNAVAILABLE`.
+4. **Commit**: `POST /bookings/commit` with `idempotency_key`, `core_correlation_id` (Core's
+   `ATT-…`), `quote_token_id`, `guest_details` (rooms/guests plus Core's merged context and optional
+   `partner_order_id`, `user_ip`, `language`), `commitment_authorization` and, for certification,
+   `certification_context`.
+   - Validation errors: 422 `VALIDATION_ERROR` (not recorded in the ledger).
+   - Ledger: same key with a different body ⇒ 409 `IDEMPOTENCY_PAYLOAD_CONFLICT`; concurrent ⇒ 409
+     `OPERATION_IN_PROGRESS`; completed ⇒ the current attempt is returned again.
+   - Commitment checks: `QUOTE_NOT_FOUND`, `COMMITMENT_QUOTE_MISMATCH`, `COMMITMENT_SCOPE_MISMATCH`,
+     `COMMITMENT_EXPIRED`, `COMMITMENT_AMOUNT_MISMATCH`, `UNSUPPORTED_COMMERCIAL_CURRENCY_OR_AMOUNT`,
+     `COMMITMENT_TYPE_NOT_ALLOWED`, `CERT_COMMITMENT_UNAUTHORIZED`, `COMMITMENT_ALREADY_CONSUMED`.
+   - Form + finish then run inline (≤ `COMMIT_INLINE_BUDGET_MS`) and the response is
+     `{status:"ok", attempt:{state:"in_flight", …}}`. Core treats `in_flight` as accepted and polls.
+5. **Status**: `POST /bookings/status` with `attempt_reference`, or `core_correlation_id` +
+   `partner_order_id`. In-flight attempts get one inline ETG status poll. `attempt.state` reaches
+   `supplier_confirmed`, `definitively_rejected` or `reconciliation_required`. `attempt.evidence`
+   holds `finish_response`, `first_status_response`, `terminal_status_response` and
+   `latest_status_response` for Core's certification validator.
+6. **Events**: every contract-state change is pushed to Core as `ratehawk.attempt.<state>` with
+   Laravel's envelope (`event_id`, `schema_version`, `supplier_code`, `supplier_account`,
+   `environment`, `standalone_attempt_reference`, `core_correlation_id`, `state_version`,
+   `occurred_at`, `payload`). An event counts as delivered only on 2xx **with a valid Core ack**. A
+   409 `EVENT_PAYLOAD_CONFLICT` dead-letters it; other failures retry with `min(3600, 15·2ⁿ)` s
+   backoff and the same `event_id`.
+7. **After booking**: `bookings/terminal-evidence`, `bookings/retrieve` (`{retrieval}`),
+   `bookings/cancel`, `bookings/reconcile`, `bookings/recovery-evidence`, `financial/evidence`.
 
-Map `attempt.state` to Core enums with an explicit translation table, e.g.
-`CONFIRMED → supplier_confirmed (capture)`, `REJECTED → supplier_rejected (release auth)`,
-`RECONCILIATION_REQUIRED → pending_reconciliation (hold auth, alert)`, `CANCELLED → cancelled
-(refund per accepted policy)`.
+## 4. Switching over from the Laravel service
 
-## 6. Catalogue projection
+1. Finish or reconcile in-flight attempts in the Laravel service; its attempt rows are not migrated.
+2. Deploy the gateway with the env above and run migrations. Check it with
+   `node scripts/sign-request.js GET /internal/v1/health`.
+3. Stop the Laravel `supplier-engine/ratehawk` service and point Core's
+   `RATEHAWK_INTERNAL_API_ORIGIN` / `RATEHAWK_INTERNAL_API_SOCKET` at the gateway.
+4. Run Core's sandbox journey (search → HP → prebook → commit → status → events) and compare it with
+   an earlier Laravel run before retiring the old service.
 
-Core pulls `POST /internal/v1/catalogue/projection` with `after_id` = last stored cursor, `limit`
-≤ 200, `include_synthetic=false`. Persist `next_after_id` only after the page is stored. Each row
-change gets a new monotonic cursor; tombstones arrive as `is_active=false`. Refresh only
-supplier-owned fields; never overwrite Direct Property edits or reviews.
-
-## 7. Wiring checklist (from the handover)
-
-- `StandaloneRateHawkApiAdapter` / internal client: route only the isolated sandbox account/environment
-  to this gateway behind a feature flag; keep legacy paths for existing orders (pinned to their engine).
-- `SupplierOfferService` / `SearchService` / `UnifiedHotelSearchService` / `CentralizedPricingEngine`:
-  single-pass price; no gateway-fee gate at availability; suppression before public token.
-- `PropertyController`, `BookingController`, `BookingStoreRequest`, `PriceRevalidationService`,
-  `BookingService`, `StandaloneBookingOrchestrationService`: per-room context, prebook once at selection,
-  idempotent checkout, local commit before HTTP (no network I/O inside DB transactions), capture
-  only after `CONFIRMED`.
-- Public HTML/JSON must never contain `net`, provider hashes or `quote_token_id` internals beyond an
-  opaque Core token.
+Orders made by the Laravel service stay retrievable through `bookings/retrieve`, because both use the
+same ETG account.

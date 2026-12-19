@@ -47,8 +47,9 @@
 | Repeated price notice loop | `prebook_records` for the quote: one row per selection; `result` should be `prebook_ok` for unchanged price; Core must not call prebook on every checkout POST |
 | Booking stuck pending | `booking_attempts.state`, `status_deadline_at`, `poll_attempts`; `jobs` where `type='booking.status'`; `RECONCILIATION_REQUIRED` ⇒ bounded reconcile job + ETG support |
 | Cancellation unknown | `CANCELLATION_UNKNOWN` ⇒ `booking.order_info` reconcile job; no refund until order info shows `cancelled` |
-| Core not updating | `outbox_events` state/`last_error`/`delivery_attempts`; dead events ⇒ fix inbox then `POST /internal/v1/events/replay` |
-| 401 from gateway | Clock skew (`INTERNAL_REPLAY_WINDOW_SECONDS`), key id, body digest (sign exact bytes), nonce reuse |
+| Core not updating | `outbox_events` state/`last_error`/`delivery_attempts`; `invalid_ack_signature` ⇒ `INTERNAL_API_OUTBOUND_SECRET` ≠ Core's `INTERNAL_API_RATEHAWK_INBOUND_SECRET`; dead events ⇒ fix inbox then `POST /internal/v1/events/replay` (ops key with `events.replay` scope) |
+| 401/403 from gateway | `error_code` says which check: `TIMESTAMP_OUT_OF_WINDOW` (clock skew, `INTERNAL_API_TIMESTAMP_TOLERANCE`), `UNKNOWN_KEY_ID`/`INVALID_SIGNATURE` (`INTERNAL_API_CORE_*` ≠ Core's `INTERNAL_API_RATEHAWK_*`), `ENVIRONMENT_MISMATCH` (`INTERNAL_API_ENVIRONMENT` ≠ `RATEHAWK_ENV`), `REPLAYED_NONCE` |
+| Core logs `INVALID_INTERNAL_ACK_SIGNATURE` | Gateway and Core secrets differ, or a proxy rewrote the response body |
 | 429 | `rate_limit_buckets`; verify `/overview` limits; HP default is 10/min per account |
 
 Useful SQL:

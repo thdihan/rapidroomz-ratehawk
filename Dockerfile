@@ -8,5 +8,5 @@ COPY src ./src
 COPY scripts ./scripts
 COPY knexfile.js ./
 USER node
-EXPOSE 8090
+EXPOSE 8001
 CMD ["node", "src/server.js"]

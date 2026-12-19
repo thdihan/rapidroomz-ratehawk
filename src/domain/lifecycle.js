@@ -49,3 +49,29 @@ export function publicStatus(state) {
     default: return 'pending';
   }
 }
+
+/**
+ * Laravel contract state names (RateHawkBookingAttempt::STATE_*), consumed by Core's
+ * StandaloneRateHawkApiAdapter and CoreSupplierEventProcessor. Core treats:
+ *   supplier_confirmed -> success, in_flight -> keep polling, definitively_rejected -> rejected,
+ *   anything else at commit -> pending reconciliation.
+ * FINISH_DISPATCHED maps to in_flight: the durable dispatch marker is written before Finish is sent and Finish
+ * is never resent, so status polling is the only (and correct) recovery path from that point.
+ */
+const CONTRACT_STATE = {
+  [T.COMMIT_ACCEPTED]: 'prepared',
+  [T.FORM_REQUESTED]: 'form_pending',
+  [T.FORM_READY]: 'form_pending',
+  [T.FINISH_DISPATCHED]: 'in_flight',
+  [T.PROCESSING]: 'in_flight',
+  [T.CONFIRMED]: 'supplier_confirmed',
+  [T.REJECTED]: 'definitively_rejected',
+  [T.RECONCILIATION_REQUIRED]: 'reconciliation_required',
+  [T.CANCELLATION_REQUESTED]: 'cancel_requested',
+  [T.CANCELLED]: 'cancelled',
+  [T.CANCELLATION_UNKNOWN]: 'cancel_uncertain',
+};
+
+export function contractState(state) {
+  return CONTRACT_STATE[state] ?? 'reconciliation_required';
+}

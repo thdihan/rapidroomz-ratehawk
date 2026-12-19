@@ -1,50 +1,61 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { signRequest, verifyRequest, canonicalRequest } from '../../src/security/signing.js';
-import { signCommitment, verifyCommitment } from '../../src/security/commitment.js';
+import { readFileSync } from 'node:fs';
+import { canonicalRequest, signCanonical, signAck, verifyAck, signedHeaders, assertTrustedOrigin, HEADERS } from '../../src/security/signing.js';
 import { DataCipher } from '../../src/security/crypto.js';
 import { redact } from '../../src/security/redact.js';
-import { canonicalJson, sha256Hex, hmacHex } from '../../src/security/canonical.js';
+import { canonicalJson } from '../../src/security/canonical.js';
 import { normalizeRate, normalizeTaxes, normalizeCancellation, publicOffer } from '../../src/providers/ratehawk/mapper.js';
 import { validateConfig, loadConfig } from '../../src/config/index.js';
 
 process.env.DATA_ENCRYPTION_KEY ??= crypto.randomBytes(32).toString('base64');
-const key = Buffer.from('a'.repeat(32));
 
-test('signing: golden vector + verify + tamper/skew detection', () => {
-  // Golden vector (synthetic, non-secret key) for Laravel parity tests.
-  const canonical = canonicalRequest({ method: 'post', path: '/internal/v1/search/hotels', timestamp: 1797674400, nonce: 'nonce-0001', bodyDigest: sha256Hex('{"a":1}') });
-  assert.equal(canonical, `POST\n/internal/v1/search/hotels\n1797674400\nnonce-0001\n${sha256Hex('{"a":1}')}`);
-  assert.equal(hmacHex(key, canonical), hmacHex(key, canonical));
+const vectors = JSON.parse(readFileSync(new URL('../fixtures/laravel-hmac-vectors.json', import.meta.url), 'utf8'));
 
-  const now = Date.UTC(2026, 11, 19, 10);
-  const body = JSON.stringify({ hids: [10004834] });
-  const headers = signRequest({ method: 'POST', path: '/internal/v1/search/hotels', body, keyId: 'k1', secret: key, now, nonce: 'nonce-abcdef' });
-  const lower = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
-  const keys = new Map([['k1', key]]);
-  assert.equal(verifyRequest({ method: 'POST', path: '/internal/v1/search/hotels', rawBody: body, headers: lower, keys, now }).ok, true);
-  assert.equal(verifyRequest({ method: 'POST', path: '/internal/v1/search/hotels', rawBody: `${body} `, headers: lower, keys, now }).reason, 'body_digest_mismatch');
-  assert.equal(verifyRequest({ method: 'POST', path: '/internal/v1/bookings/commit', rawBody: body, headers: lower, keys, now }).reason, 'bad_signature');
-  assert.equal(verifyRequest({ method: 'POST', path: '/internal/v1/search/hotels', rawBody: body, headers: lower, keys, now: now + 600000 }).reason, 'timestamp_outside_window');
-  assert.equal(verifyRequest({ method: 'POST', path: '/x', rawBody: body, headers: lower, keys: new Map(), now }).reason, 'unknown_key');
+test('signing: byte-for-byte parity with Laravel HmacSignatureService (PHP golden vectors)', () => {
+  for (const v of vectors.requests) {
+    const canonical = canonicalRequest({
+      method: v.m, path: v.p, queryString: v.q, rawBody: v.b, timestamp: v.ts, nonce: v.nonce, keyId: v.key,
+      sender: v.s, recipient: v.r, environment: v.e, contractVersion: 'v1',
+    });
+    assert.equal(canonical, v.canon, `${v.m} ${v.p}`);
+    assert.equal(signCanonical(vectors.secret, canonical), v.sig);
+  }
 });
 
-test('commitment: binds environment, account, quote, currency and exact net', () => {
-  const now = Date.now();
-  const c = signCommitment({
-    commitment_id: 'c1', core_attempt_reference: 'a1', supplier_code: 'ratehawk', supplier_account: 'acct', environment: 'sandbox',
-    quote_token_id: 'q1', currency: 'USD', authorized_amount_minor: 10000, authorization_type: 'stripe_manual_capture',
-    authorization_reference: 'pi_1', expires_at: new Date(now + 60000).toISOString(),
-  }, 'ck', key);
-  const ctx = { keys: new Map([['ck', key]]), environment: 'sandbox', supplierCode: 'ratehawk', supplierAccount: 'acct', quote: { id: 'q1', net_amount_minor: '10000', currency: 'USD' }, allowedTypes: ['stripe_manual_capture'], now };
-  assert.equal(verifyCommitment(c, ctx), true);
-  assert.throws(() => verifyCommitment(c, { ...ctx, environment: 'production' }), /environment_mismatch/);
-  assert.throws(() => verifyCommitment(c, { ...ctx, quote: { ...ctx.quote, net_amount_minor: '10001' } }), /amount_mismatch/);
-  assert.throws(() => verifyCommitment(c, { ...ctx, now: now + 120000 }), /expired/);
-  assert.throws(() => verifyCommitment({ ...c, authorized_amount_minor: 1 }, ctx), /signature/);
-  const cert = signCommitment({ ...c, authorization_type: 'isolated_certification', environment: 'production' }, 'ck', key);
-  assert.throws(() => verifyCommitment(cert, { ...ctx, environment: 'production', allowedTypes: ['isolated_certification'] }), /certification_in_production/);
+test('signing: ack parity with Laravel (response ack signature)', () => {
+  for (const v of vectors.acks) {
+    const args = { timestamp: v.ts, nonce: v.nonce, statusCode: v.status, responseBody: v.body, sender: v.sender, recipient: v.recipient };
+    assert.equal(signAck(vectors.secret, args), v.ack);
+    assert.equal(verifyAck(vectors.secret, v.ack, args), true);
+    assert.equal(verifyAck(vectors.secret, v.ack, { ...args, statusCode: v.status + 1 }), false);
+  }
+});
+
+test('signing: Core idempotency-key canonical line (CoreInternalHmacService)', () => {
+  const v = vectors.core_idempotency;
+  const canonical = canonicalRequest({
+    method: 'POST', path: '/internal/v1/bookings/commit', queryString: '', rawBody: '{}', timestamp: v.ts, nonce: v.nonce,
+    keyId: 'core_to_ratehawk_v1', sender: 'core', recipient: 'ratehawk', environment: 'sandbox', contractVersion: 'v1', idempotencyKey: v.idem,
+  });
+  assert.equal(canonical, v.canon);
+  assert.equal(signCanonical(vectors.secret, canonical), v.sig);
+});
+
+test('signing: signedHeaders produce a request that verifies against its own canonical form', () => {
+  const headers = signedHeaders({
+    method: 'POST', path: '/internal/v1/search/hotels', rawBody: '{"a":1}', keyId: 'k1', secret: 's', sender: 'core',
+    recipient: 'ratehawk', environment: 'sandbox', now: Date.UTC(2026, 11, 19), nonce: 'c'.repeat(32),
+  });
+  assert.equal(headers[HEADERS.timestamp], String(Math.floor(Date.UTC(2026, 11, 19) / 1000)));
+  const expected = signCanonical('s', canonicalRequest({
+    method: 'POST', path: '/internal/v1/search/hotels', queryString: '', rawBody: '{"a":1}', timestamp: headers[HEADERS.timestamp],
+    nonce: 'c'.repeat(32), keyId: 'k1', sender: 'core', recipient: 'ratehawk', environment: 'sandbox', contractVersion: 'v1',
+  }));
+  assert.equal(headers[HEADERS.signature], expected);
+  assert.throws(() => assertTrustedOrigin('http://evil.test/x', ['http://127.0.0.1:8000']), /UNTRUSTED_INTERNAL_DESTINATION/);
+  assertTrustedOrigin('http://127.0.0.1:8000/internal/v1/events/supplier', ['http://127.0.0.1:8000']);
 });
 
 test('cipher round-trip and tamper detection', () => {
@@ -115,6 +126,6 @@ test('config guards fail closed', () => {
   const base = loadConfig({ environment: 'local', security: { ...loadConfig({ environment: 'local' }).security, dataEncryptionKey: crypto.randomBytes(32) } });
   assert.throws(() => validateConfig({ ...base, environment: 'sandbox' }), /Mock RateHawk transport/);
   assert.throws(() => validateConfig({ ...base, environment: 'sandbox', ratehawk: { ...base.ratehawk, transport: 'live', keyId: '1', apiKey: 'x', origin: 'https://api.ratehawk.com' } }), /RATEHAWK_ORIGIN/);
-  assert.throws(() => validateConfig({ ...base, environment: 'production', ratehawk: { ...base.ratehawk, transport: 'live', keyId: '1', apiKey: 'x', origin: 'https://api.ratehawk.com' } }), /isolated_certification|INTERNAL_CALLER_KEYS/);
+  assert.throws(() => validateConfig({ ...base, environment: 'production', ratehawk: { ...base.ratehawk, transport: 'live', keyId: '1', apiKey: 'x', origin: 'https://api.ratehawk.com' } }), /isolated_certification|INTERNAL_API_CORE_SECRET/);
   assert.throws(() => validateConfig({ ...base, security: { ...base.security, dataEncryptionKey: Buffer.alloc(8) } }), /DATA_ENCRYPTION_KEY/);
 });

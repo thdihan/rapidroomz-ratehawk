@@ -85,7 +85,7 @@ export function selectPaymentType(rate, allowedTypes = ['deposit']) {
  * Normalize one ETG rate into the canonical offer (internal). Includes private fields
  * (book_hash) which are stored encrypted and NEVER returned to Core in clear.
  */
-export function normalizeRate(rate, { hid, allowedPaymentTypes } = {}) {
+export function normalizeRate(rate, { hid, externalHotelId, allowedPaymentTypes } = {}) {
   const reasons = [];
   const pt = selectPaymentType(rate, allowedPaymentTypes);
   if (!pt) reasons.push('no_supported_payment_type');
@@ -109,6 +109,7 @@ export function normalizeRate(rate, { hid, allowedPaymentTypes } = {}) {
 
   const offer = {
     hid: hid ?? null,
+    external_hotel_id: externalHotelId ?? (hid != null ? String(hid) : null),
     room_name: rate.room_name ?? null,
     original_rate_name: rate.room_name_info?.original_rate_name ?? null,
     rg_ext: rate.rg_ext ?? null,
@@ -159,7 +160,7 @@ export function rateIdentity(o) {
 
 export function normalizeHotels(data, opts) {
   return (data?.hotels ?? []).map((h) => {
-    const offers = (h.rates ?? []).map((r) => normalizeRate(r, { ...opts, hid: h.hid }));
+    const offers = (h.rates ?? []).map((r) => normalizeRate(r, { ...opts, hid: h.hid, externalHotelId: h.id ?? null }));
     return {
       hid: h.hid ?? null,
       id: h.id ?? null,

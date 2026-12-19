@@ -21,7 +21,7 @@ import { OutboxService } from './services/outboxService.js';
 
 export const systemClock = { now: () => Date.now() };
 
-export async function buildContainer({ config = loadConfig(), db, logger, clock = systemClock, transport, fetchImpl } = {}) {
+export async function buildContainer({ config = loadConfig(), db, logger, clock = systemClock, transport, fetchImpl, eventSender, sleep } = {}) {
   const log = logger ?? createLogger({ level: config.service.logLevel, environment: config.environment });
   const knex = db ?? createDb(config.db);
   const cipher = new DataCipher(config.security.dataEncryptionKey);
@@ -54,14 +54,14 @@ export async function buildContainer({ config = loadConfig(), db, logger, clock 
   registry.register(adapter);
 
   const queue = new JobQueue({ db: knex, clock, leaseSeconds: config.lifecycle.jobLeaseSeconds });
-  const attempts = new AttemptStore({ db: knex, clock, environment: config.environment });
+  const attempts = new AttemptStore({ db: knex, clock, environment: config.security.contractEnvironment });
   const quotes = new QuoteRepository({ db: knex, clock });
-  const deps = { db: knex, registry, cipher, clock, config, quotes, attempts, queue, logger: log };
+  const deps = { db: knex, registry, cipher, clock, config, quotes, attempts, queue, logger: log, sleep };
   const search = new SearchService(deps);
   const prebook = new PrebookService(deps);
   const booking = new BookingService(deps);
   const catalogue = new CatalogueService(deps);
-  const outbox = new OutboxService({ db: knex, clock, config, logger: log, fetchImpl });
+  const outbox = new OutboxService({ db: knex, clock, config, logger: log, sender: eventSender });
 
   const handlers = {
     'booking.form': (p) => booking.runForm(p),

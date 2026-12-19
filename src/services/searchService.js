@@ -53,7 +53,11 @@ export class SearchService {
     return {
       preview: true, // SERP is a preview; HP is the source of live sellable offers
       context: this.serializeContext(ctx),
-      hotels: hotels.map((h) => ({ hid: h.hid, offers: h.offers.map(publicOffer), counts: h.counts })),
+      hotels: hotels.map((h) => ({
+        hid: h.hid,
+        offers: h.offers.map((o) => ({ ...publicOffer(o), _hashes: { book_hash: o._private.book_hash ?? null, match_hash: o._private.match_hash ?? null } })),
+        counts: h.counts,
+      })),
       diagnostics: {
         provider_request_id: result.requestId,
         provider_hotels: result.data?.hotels?.length ?? 0,
@@ -128,7 +132,7 @@ export class SearchService {
             residency: ctx.residency,
             language: ctx.language,
             occupancy: JSON.stringify(ctx.guests),
-            offer: JSON.stringify(publicOffer(enriched)),
+            offer: JSON.stringify({ ...publicOffer(enriched), match_hash: offer._private.match_hash ?? null }),
             book_hash_enc: this.cipher.encrypt(offer._private.book_hash),
             rate_identity: rateIdentity(offer),
             terms_fingerprint: offer.terms_fingerprint,
@@ -140,7 +144,10 @@ export class SearchService {
             expires_at: expiresAt,
           });
         }
-        offers.push({ quote_token_id: offer.eligible ? id : null, ...publicOffer(enriched), expires_at: offer.eligible ? expiresAt.toISOString() : null });
+        offers.push({
+          quote_token_id: offer.eligible ? id : null, ...publicOffer(enriched), expires_at: offer.eligible ? expiresAt.toISOString() : null,
+          _hashes: { book_hash: offer._private.book_hash ?? null, match_hash: offer._private.match_hash ?? null },
+        });
       }
       if (rows.length) await this.db.batchInsert('offer_quotes', rows, 100);
     }

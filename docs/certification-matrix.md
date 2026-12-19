@@ -17,7 +17,7 @@ No row may be marked PASS for certification from mock data. Final acceptance is 
 | RH06 | Monaco + children 0 & 17 | as above | S06/S07 | TODO |
 | RH07 | 8819557 +10% at tolerance 0 | `price_increase_percent` capped by policy; increase → `unavailable` | RH07 | TODO (document N/A for higher tolerance) |
 | RH08 | `unknown_success` | Finish once, poll to ok | RH08 | TODO |
-| RH09 | `unknown_soldout` | Final failure, REJECTED event (Core releases auth) | RH09/10 | TODO |
+| RH09 | `unknown_soldout` | Final failure, `ratehawk.attempt.definitively_rejected` event (Core releases auth) | RH09/10 | TODO |
 | RH10 | `unknown_book_limit` | as above | RH09/10 | TODO |
 | RH11 | Booking cutoff | Deadline from first durable dispatch, RECONCILIATION_REQUIRED | B10/RH11 | OPEN: negotiated cutoff with ETG |
 
@@ -50,7 +50,7 @@ No row may be marked PASS for certification from mock data. Final acceptance is 
 | B04 B05 B06 B11 B12 B16 | CORE |
 | B14 (delayed order info) | GATEWAY-READY (retry until found, bounded) |
 | B15 (uncertain cancel) | GATEWAY-READY (CANCELLATION_UNKNOWN + reconcile) |
-| I01 (PHP parity golden vectors) | TODO: capture from Laravel and adapt `src/security/signing.js` |
+| I01 (PHP parity golden vectors) | Done: `tests/fixtures/laravel-hmac-vectors.json` generated from the Laravel classes; unit-tested |
 | I02 I03 I10 | LOCAL-MOCK |
 | I04 | LOCAL-MOCK (outbox retry, signed delivery) |
 | I05 | GATEWAY-READY (shared MySQL limiter) |
