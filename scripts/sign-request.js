@@ -3,7 +3,11 @@
 // gateway's X-Internal-Ack-Signature.
 //   node scripts/sign-request.js POST /internal/v1/search/hotels '{"hids":[10004834],...}'
 // Uses INTERNAL_API_CORE_KEY_ID / INTERNAL_API_CORE_SECRET (sender "core", recipient "ratehawk").
+// Target: GATEWAY_URL (default http://HTTP_HOST:HTTP_PORT), or a Unix socket with GATEWAY_SOCKET, e.g.
+//   GATEWAY_SOCKET=/run/rapidroomz-ratehawk-http/api.sock GATEWAY_URL=http://ratehawk-internal.local \
+//   node scripts/sign-request.js GET /internal/v1/health          # same path Core uses, through HAProxy
 import 'dotenv/config';
+import http from 'node:http';
 import { signedHeaders, verifyAck, HEADERS } from '../src/security/signing.js';
 import { loadConfig } from '../src/config/index.js';
 
@@ -19,11 +23,29 @@ const headers = secret
     environment: cfg.security.contractEnvironment, correlationId: `cli-${Date.now()}`,
   })
   : { 'Content-Type': 'application/json' };
-const res = await fetch(new URL(path, base), { method, headers, body: rawBody || undefined, redirect: 'error' });
-const text = await res.text();
+const url = new URL(path, base);
+const res = await new Promise((resolve, reject) => {
+  const req = http.request({
+    method: method.toUpperCase(),
+    hostname: url.hostname,
+    port: url.port || undefined,
+    path: `${url.pathname}${url.search}`,
+    headers: { ...headers, ...(rawBody ? { 'Content-Length': Buffer.byteLength(rawBody) } : {}) },
+    ...(process.env.GATEWAY_SOCKET ? { socketPath: process.env.GATEWAY_SOCKET } : {}),
+    timeout: 150000,
+  }, (r) => {
+    const chunks = [];
+    r.on('data', (c) => chunks.push(c));
+    r.on('end', () => resolve({ status: r.statusCode, headers: r.headers, text: Buffer.concat(chunks).toString('utf8') }));
+  });
+  req.on('timeout', () => req.destroy(new Error('timeout')));
+  req.on('error', reject);
+  req.end(rawBody || undefined);
+});
+const { text } = res;
 console.log(`HTTP ${res.status}`);
 if (secret) {
-  const ackOk = verifyAck(secret, res.headers.get(HEADERS.ack) ?? '', {
+  const ackOk = verifyAck(secret, res.headers[HEADERS.ack.toLowerCase()] ?? '', {
     timestamp: headers[HEADERS.timestamp], nonce: headers[HEADERS.nonce], statusCode: res.status, responseBody: text,
     sender: cfg.security.serviceIdentity, recipient: 'core',
   });

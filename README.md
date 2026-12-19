@@ -316,7 +316,11 @@ or reconcile in-flight Laravel attempts before switching.
 
 ## Deployment
 
-See [`deploy/runbooks/operations.md`](deploy/runbooks/operations.md). In short: dedicated MySQL
+**Hostinger VPS next to Core:** step-by-step guide in
+[`docs/deployment-hostinger-vps.md`](docs/deployment-hostinger-vps.md). It replaces the Laravel engine
+behind Core's existing HAProxy socket (`deploy/haproxy/ratehawk-gateway.cfg`), with no Core changes.
+
+Generic runbook: [`deploy/runbooks/operations.md`](deploy/runbooks/operations.md). In short: dedicated MySQL
 schema/user (`deploy/config/mysql-setup.sql`), env file outside Git
 (`deploy/config/sandbox.env.template`), systemd units for API and worker
 (`deploy/systemd/*@.service`, instance = environment), private Unix socket, forward-only migrations
@@ -338,8 +342,8 @@ src/
   http/              routes, Laravel contract serializers, middleware (HMAC auth + ack, errors)
   store/             knex db + migrations + evidence repository
 api/openapi-internal.yaml
-deploy/{systemd,config,runbooks}
-docs/{laravel-integration.md, certification-matrix.md}
+deploy/{systemd,haproxy,config,runbooks}
+docs/{laravel-integration.md, deployment-hostinger-vps.md, certification-matrix.md}
 scripts/             keys, signed requests, catalogue sync, golden/ (PHP vector generator)
 tests/{unit,integration}
 ```

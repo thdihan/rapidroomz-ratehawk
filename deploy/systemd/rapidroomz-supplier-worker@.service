@@ -19,6 +19,18 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
+# Same isolation idea as the VPS's Laravel units: no access to Core's code/.env or the old engine.
+InaccessiblePaths=-/var/www/rapidroomz -/var/www/rapidroomz-laravel -/var/www/rapidroomz-sandbox -/var/www/rapidroomz-ratehawk-sandbox -/etc/mysql -/var/run/docker.sock
+# Outbound HTTPS to RateHawk (api-sandbox.ratehawk.com / api.ratehawk.com) needs AF_INET/AF_INET6;
+# Core, HAProxy and MySQL are reached over Unix sockets only. Nothing listens on TCP.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+UMask=0007
+ReadWritePaths=-/var/run/mysqld
 CapabilityBoundingSet=
 
 [Install]

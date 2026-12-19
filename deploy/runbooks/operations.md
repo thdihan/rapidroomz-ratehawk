@@ -5,6 +5,10 @@
 
 ## 1. First install on an isolated sandbox (owner-approved)
 
+> On the Hostinger VPS that runs RapidRoomz Core, follow
+> [`docs/deployment-hostinger-vps.md`](../../docs/deployment-hostinger-vps.md) (HAProxy backend swap, socket
+> groups, secrets copied from the Laravel engine, cut-over and rollback). The steps below are the generic outline.
+
 1. Read-only preflight (handover §13): Apache vhosts, systemd units, sockets, DB names, egress IP,
    installed release manifest. Do **not** restart shared PHP-FPM/Apache or touch production.
 2. `sudo useradd --system --no-create-home rrz-supplier-sandbox`
